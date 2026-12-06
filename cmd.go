@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -10,8 +12,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/arnodel/golua/ast"
+	"github.com/arnodel/golua/debugger"
+	"github.com/arnodel/golua/debugger/mobdebug"
 	"github.com/arnodel/golua/lib"
 	"github.com/arnodel/golua/lib/base"
 	"github.com/arnodel/golua/lib/debuglib"
@@ -20,15 +25,20 @@ import (
 )
 
 type luaCmd struct {
-	disFlag        bool
-	astFlag        bool
-	unbufferedFlag bool
-	reservedGlobal bool
-	cpuLimit       uint64
-	memLimit       uint64
-	flags          string
-	workDir        string
-	exec           execFlags
+	disFlag           bool
+	astFlag           bool
+	unbufferedFlag    bool
+	reservedGlobal    bool
+	cpuLimit          uint64
+	memLimit          uint64
+	flags             string
+	workDir           string
+	exec              execFlags
+	debugConnect      string
+	debugListen       string
+	debugWait         bool
+	debugBaseDir      string
+	debugEvalCPULimit uint64
 
 	complianceFlags rt.ComplianceFlags
 }
@@ -40,6 +50,11 @@ func (c *luaCmd) setFlags() {
 	flag.BoolVar(&c.reservedGlobal, "G", false, "Make 'global' a reserved keyword")
 	flag.Var(&c.exec, "e", "statement to execute")
 	flag.StringVar(&c.workDir, "cwd", "", "run as if started in this directory (the script path is relative to it too)")
+	flag.StringVar(&c.debugConnect, "debug-connect", "", "Connect outbound to a listening MobDebug controller (default for -debug-wait, e.g. \"127.0.0.1:8172\")")
+	flag.StringVar(&c.debugListen, "debug-listen", "", "Listen for a dial-out MobDebug controller on addr (e.g. \"127.0.0.1:8172\" or \":0\")")
+	flag.BoolVar(&c.debugWait, "debug-wait", false, "Wait for debugger connection and pause before running (defaults to -debug-connect 127.0.0.1:8172)")
+	flag.StringVar(&c.debugBaseDir, "debug-basedir", "", "Base directory for debugger source paths (defaults to -cwd or current working directory)")
+	flag.Uint64Var(&c.debugEvalCPULimit, "debug-eval-cpulimit", 0, "Optional CPU limit for debugger EXEC/watch evaluations (0 = unlimited)")
 
 	if rt.QuotasAvailable {
 		flag.Uint64Var(&c.cpuLimit, "cpulimit", 0, "CPU limit")
@@ -57,6 +72,15 @@ func (c *luaCmd) run() (retcode int) {
 		readStdin bool
 		repl      bool
 	)
+
+	if c.debugConnect != "" && c.debugListen != "" {
+		return fatal("Cannot specify both -debug-connect and -debug-listen")
+	}
+	debugConnect := c.debugConnect
+	if c.debugWait && debugConnect == "" && c.debugListen == "" {
+		debugConnect = mobdebug.DefaultAddr
+	}
+	debugEnabled := (debugConnect != "" || c.debugListen != "") && !c.astFlag && !c.disFlag
 
 	buffered := !isaTTY(os.Stdin) || flag.NArg() > 0
 	if c.unbufferedFlag {
@@ -93,6 +117,56 @@ func (c *luaCmd) run() (retcode int) {
 
 	// Run finalizers before we exit
 	defer r.Close(nil)
+
+	if debugEnabled {
+		baseDir := c.debugBaseDir
+		if baseDir == "" && c.workDir != "" {
+			baseDir = c.workDir
+		}
+		if baseDir == "" {
+			baseDir, _ = os.Getwd()
+		}
+		if baseDir != "" && !filepath.IsAbs(baseDir) {
+			if abs, absErr := filepath.Abs(baseDir); absErr == nil {
+				baseDir = abs
+			}
+		}
+		hub := debugger.NewHub(debugger.Config{
+			BaseDir: baseDir,
+			EvalLimits: rt.RuntimeResources{
+				Cpu: c.debugEvalCPULimit,
+			},
+		})
+		hub.Attach("main", r)
+		dbgSrv := mobdebug.NewServer(hub)
+		dbgSrv.WrapStdout(r)
+		defer dbgSrv.Close()
+
+		if c.debugListen != "" {
+			if err := dbgSrv.Listen(c.debugListen); err != nil {
+				return fatal("Error starting debugger listener on %s: %s", c.debugListen, err)
+			}
+			fmt.Fprintf(os.Stderr, "golua: debugger listening on %s\n", dbgSrv.Addr())
+			if c.debugWait {
+				if err := dbgSrv.WaitForClient(context.Background()); err != nil {
+					return fatal("Error waiting for debugger client: %s", err)
+				}
+			}
+		} else {
+			if c.debugWait {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				err = dbgSrv.ConnectRetry(ctx, debugConnect, 50*time.Millisecond)
+				cancel()
+			} else {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				err = dbgSrv.Connect(ctx, debugConnect)
+				cancel()
+			}
+			if err != nil {
+				return fatal("Error connecting to debugger controller %s: %s", debugConnect, err)
+			}
+		}
+	}
 
 	if len(c.exec) == 0 && flag.NArg() == 0 {
 		chunkName = "<stdin>"
@@ -132,6 +206,9 @@ func (c *luaCmd) run() (retcode int) {
 		clos := r.LoadLuaUnit(unit, rt.TableValue(r.GlobalEnv()))
 		cerr := rt.Call(r.MainThread(), rt.FunctionValue(clos), argVals, rt.NewTerminationWith(nil, 0, false))
 		if cerr != nil {
+			if errors.Is(cerr, debugger.ErrDebugExit) {
+				return 0
+			}
 			return fatal("!!! %s", cerr.Error())
 		}
 	}
@@ -182,6 +259,9 @@ func (c *luaCmd) run() (retcode int) {
 	}
 	cerr := rt.Call(r.MainThread(), rt.FunctionValue(clos), argVals, rt.NewTerminationWith(nil, 0, false))
 	if cerr != nil {
+		if errors.Is(cerr, debugger.ErrDebugExit) {
+			return 0
+		}
 		return fatal("!!! %s", cerr.Error())
 	}
 	return 0

@@ -179,7 +179,7 @@ func (h *Hub) BeginSession(armInitialPause bool) {
 	if armInitialPause {
 		h.armNewTargets = true
 		for _, tgt := range h.targets {
-			if tgt.status != StatusPaused {
+			if tgt.status != StatusPaused || tgt.resuming {
 				tgt.stepMode = StepInto
 				tgt.initialPause = true
 			}
@@ -195,13 +195,17 @@ func (h *Hub) BeginSession(armInitialPause bool) {
 	}
 }
 
-// Done detaches the active debug session, clears stepping/suspend state,
+// Done detaches the active debug session, clears breakpoints/watches/stepping,
 // sets debugMask to 0 on all VMs, and resumes any paused VMs.
 func (h *Hub) Done() {
 	h.mu.Lock()
 	wasAttached := h.clientAttached
 	h.clientAttached = false
 	h.armNewTargets = false
+	h.breakpoints = make(map[int32]map[string]struct{})
+	h.bpCount = 0
+	h.watches = nil
+	h.nextWatchID = 0
 
 	callOnResume := false
 	if h.inPausedState {
@@ -210,6 +214,7 @@ func (h *Hub) Done() {
 	}
 
 	for _, tgt := range h.targets {
+		tgt.resumeGen++
 		tgt.stepMode = StepNone
 		tgt.stepThread = nil
 		tgt.stepDepth = 0
@@ -243,6 +248,10 @@ func (h *Hub) Exit() {
 	wasAttached := h.clientAttached
 	h.clientAttached = false
 	h.armNewTargets = false
+	h.breakpoints = make(map[int32]map[string]struct{})
+	h.bpCount = 0
+	h.watches = nil
+	h.nextWatchID = 0
 
 	callOnResume := false
 	if h.inPausedState {
@@ -275,11 +284,29 @@ func (h *Hub) Exit() {
 	}
 }
 
-// SetBaseDir updates the Hub's normalized BASEDIR and invalidates cached paths.
+// SetBaseDir updates the Hub's normalized BASEDIR, invalidates cached paths,
+// and re-normalizes paused file locations for any currently paused targets.
 func (h *Hub) SetBaseDir(dir string) {
 	h.mu.Lock()
 	h.baseDir = NormalizeBaseDir(dir)
 	h.baseDirGen.Add(1)
+	for _, tgt := range h.targets {
+		if tgt.status == StatusPaused && !tgt.resuming && tgt.pausedCont != nil {
+			var raw string
+			if lc, ok := tgt.pausedCont.(*rt.LuaCont); ok && lc.Closure != nil && lc.Closure.Code != nil {
+				raw = lc.Closure.Code.Source()
+			} else if info := tgt.pausedCont.DebugInfo(); info != nil {
+				raw = info.Source
+			}
+			if raw != "" {
+				display, _ := tgt.normalizeRawPath(raw, h.baseDir, h.cfg.CaseInsensitive)
+				tgt.pausedFile = display
+				if tgt.id == h.activeTarget {
+					h.lastFile = display
+				}
+			}
+		}
+	}
 	h.mu.Unlock()
 }
 
@@ -561,6 +588,7 @@ func (h *Hub) resumeTarget(id TargetID, mode StepMode, resumeAll bool) error {
 	}
 
 	// Configure step state on the focused target.
+	tgt.resumeGen++
 	tgt.initialPause = false
 	tgt.suspendRequested = false
 	tgt.pauseAllSecondary = false
@@ -585,6 +613,7 @@ func (h *Hub) resumeTarget(id TargetID, mode StepMode, resumeAll bool) error {
 			if other == tgt {
 				continue
 			}
+			other.resumeGen++
 			other.initialPause = false
 			other.suspendRequested = false
 			other.pauseAllSecondary = false
@@ -616,7 +645,7 @@ func (h *Hub) Suspend(id TargetID) {
 	defer h.mu.Unlock()
 	if id == 0 && h.cfg.PauseMode == PauseAll {
 		for _, tgt := range h.targets {
-			if tgt.status != StatusPaused {
+			if tgt.status != StatusPaused || tgt.resuming {
 				tgt.suspendRequested = true
 				tgt.updateMaskLocked()
 			}
@@ -624,7 +653,7 @@ func (h *Hub) Suspend(id TargetID) {
 		return
 	}
 	tgt := h.resolveTargetLocked(id)
-	if tgt == nil || tgt.status == StatusPaused {
+	if tgt == nil || (tgt.status == StatusPaused && !tgt.resuming) {
 		return
 	}
 	tgt.suspendRequested = true
@@ -750,6 +779,7 @@ type target struct {
 	exitRequested     bool
 	detached          bool
 	resuming          bool
+	resumeGen         uint64
 
 	pausedThread *rt.Thread
 	pausedCont   rt.Cont
@@ -882,6 +912,7 @@ func (tgt *target) OnEvent(t *rt.Thread, c rt.Cont, event rt.DebugEvent, line in
 
 		baseDir := h.baseDir
 		caseInsensitive := h.cfg.CaseInsensitive
+		startGen := tgt.resumeGen
 
 		var (
 			shouldPause bool
@@ -972,13 +1003,13 @@ func (tgt *target) OnEvent(t *rt.Thread, c rt.Cont, event rt.DebugEvent, line in
 		if displayFile == "" {
 			displayFile, _ = tgt.normalizeContPath(c, baseDir, caseInsensitive)
 		}
-		return tgt.pause(t, c, reason, displayFile, line, watchIdx)
+		return tgt.pause(t, c, reason, displayFile, line, watchIdx, startGen)
 	}
 
 	return nil
 }
 
-func (tgt *target) pause(t *rt.Thread, c rt.Cont, reason StopReason, file string, line int32, watchIdx int) error {
+func (tgt *target) pause(t *rt.Thread, c rt.Cont, reason StopReason, file string, line int32, watchIdx int, startGen uint64) error {
 	h := tgt.hub
 	resumeAccounting := tgt.rt.SuspendAccounting()
 	defer resumeAccounting()
@@ -988,7 +1019,7 @@ func (tgt *target) pause(t *rt.Thread, c rt.Cont, reason StopReason, file string
 		h.mu.Unlock()
 		return ErrDebugExit
 	}
-	if tgt.detached {
+	if tgt.detached || tgt.resumeGen != startGen {
 		h.mu.Unlock()
 		return nil
 	}
@@ -1028,7 +1059,7 @@ func (tgt *target) pause(t *rt.Thread, c rt.Cont, reason StopReason, file string
 	// Under PauseAll, freeze every other attached VM at its next safepoint.
 	if h.cfg.PauseMode == PauseAll {
 		for _, other := range h.targets {
-			if other != tgt && other.status != StatusPaused {
+			if other != tgt && (other.status != StatusPaused || other.resuming) {
 				other.suspendRequested = true
 				other.pauseAllSecondary = true
 				other.updateMaskLocked()
