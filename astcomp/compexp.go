@@ -106,6 +106,14 @@ func (c *expCompiler) ProcessEtcExp(e ast.Etc) {
 // ProcessFunctionExp compiles a Function.
 func (c *expCompiler) ProcessFunctionExp(f ast.Function) {
 	fc := c.NewChild(f.Name)
+	var lineDefined, lastLineDefined int32
+	if p := f.StartPos(); p != nil {
+		lineDefined = int32(p.Line)
+	}
+	if p := f.EndPos(); p != nil {
+		lastLineDefined = int32(p.Line)
+	}
+	fc.SetFuncMeta(lineDefined, lastLineDefined, false, uint8(len(f.Params)), f.HasDots)
 	fc.compileFunctionBody(f)
 	kidx, upvalues := fc.Close()
 	c.emitInstr(f, ir.MkClosure{

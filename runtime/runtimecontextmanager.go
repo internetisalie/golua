@@ -6,6 +6,7 @@ package runtime
 import (
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/arnodel/golua/safeio"
@@ -190,6 +191,94 @@ func (m *runtimeContextManager) PopContext() RuntimeContext {
 	return &mCopy
 }
 
+// SuspendAccounting pauses CPU, memory, and wall-clock time accounting on the
+// active runtime context until the returned resume function is called.
+// Elapsed wall-clock time while suspended is added to startTime across the
+// active context chain so paused time never trips time limits.
+func (m *runtimeContextManager) SuspendAccounting() func() {
+	pausedAt := now()
+	if m.trackTime && m.startTime > 0 && pausedAt >= m.startTime {
+		m.usedResources.Millis = pausedAt - m.startTime
+	}
+	savedCpu := m.trackCpu
+	savedMem := m.trackMem
+	savedTime := m.trackTime
+	m.trackCpu = false
+	m.trackMem = false
+	m.trackTime = false
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			elapsed := now() - pausedAt
+			if elapsed > 0 {
+				for ctx := m; ctx != nil; ctx = ctx.parent {
+					if ctx.startTime > 0 {
+						ctx.startTime += elapsed
+					}
+				}
+			}
+			m.trackCpu = savedCpu
+			m.trackMem = savedMem
+			m.trackTime = savedTime
+		})
+	}
+}
+
+// PushIsolatedEvalContext pushes a nested runtime context for debugger
+// evaluations (EXEC / watches) that isolates resource accounting from the
+// parent context while inheriting the parent's compliance flags, filesystem
+// access, working directory, and message handler.
+//
+// When limits is all zeros (unlimited), this is a no-op so accounting stays as
+// the caller configured it (typically suspended via SuspendAccounting).
+// Otherwise, the evaluation runs with its own hard limits (not clamped by the
+// parent's remaining budget), and popping restores the parent without charging
+// the evaluation's usage or propagating termination to the parent.
+//
+// Note: non-zero Cpu, Memory, or Millis limits add ComplyCpuSafe,
+// ComplyMemSafe, or ComplyTimeSafe to requiredFlags (same as PushContext).
+// Values allocated during evaluation and stored into the paused program survive
+// pop without being charged to the parent.
+func (m *runtimeContextManager) PushIsolatedEvalContext(limits RuntimeResources) func() {
+	if limits == (RuntimeResources{}) {
+		return func() {}
+	}
+	parent := *m
+	m.hardLimits = limits
+	m.softLimits = limits
+	m.usedResources = RuntimeResources{}
+	m.startTime = now()
+	m.nextCpuThreshold = cpuThresholdIncrement
+	if limits.Cpu > 0 {
+		m.requiredFlags |= ComplyCpuSafe
+	}
+	if limits.Memory > 0 {
+		m.requiredFlags |= ComplyMemSafe
+	}
+	if limits.Millis > 0 {
+		m.requiredFlags |= ComplyTimeSafe
+	}
+	m.trackTime = limits.Millis > 0
+	m.trackCpu = limits.Cpu > 0 || m.trackTime
+	m.trackMem = limits.Memory > 0
+	m.stopLevel = 0
+	m.status = StatusLive
+	m.weakRefPool = NewWeakPool()
+	m.gcPolicy = IsolateGCPolicy
+	m.parent = &parent
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			if m.parent == nil {
+				return
+			}
+			m.weakRefPool.ExtractAllMarkedFinalize()
+			releaseResources(m.weakRefPool.ExtractAllMarkedRelease())
+			*m = *m.parent
+		})
+	}
+}
+
 func (m *runtimeContextManager) RequireCPU(cpuAmount uint64) {
 	if m.trackCpu {
 		// The path with limit is "outlined" so RequireCPU can be inlined,
@@ -269,7 +358,7 @@ func (m *runtimeContextManager) RequireBytes(n int) (mem uint64) {
 func (m *runtimeContextManager) ReleaseMem(memAmount uint64) {
 	// TODO: think about what to do when memory is released when unwinding from
 	// a quota exceeded error
-	if m.hardLimits.Memory > 0 {
+	if m.trackMem && m.hardLimits.Memory > 0 {
 		if memAmount <= m.usedResources.Memory {
 			m.usedResources.Memory -= memAmount
 		} else {

@@ -23,6 +23,7 @@ func CompileLuaChunk(source string, s ast.BlockStat) (kidx uint, consts []ir.Con
 	rootIrC := ir.NewCodeBuilder("<global chunk>", kp)
 	rootIrC.DeclareLocal("_ENV", rootIrC.GetFreeRegister())
 	irC := rootIrC.NewChild("<main chunk>")
+	irC.SetFuncMeta(0, 0, true, 0, true)
 	c := &compiler{CodeBuilder: irC}
 	c.compileFunctionBody(ast.Function{
 		ParList: ast.ParList{HasDots: true},

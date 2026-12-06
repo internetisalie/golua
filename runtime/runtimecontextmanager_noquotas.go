@@ -97,6 +97,16 @@ func (m *runtimeContextManager) CallContext(def RuntimeContextDef, f func() erro
 	return nil, f()
 }
 
+// SuspendAccounting is a no-op when quotas are disabled.
+func (m *runtimeContextManager) SuspendAccounting() func() {
+	return func() {}
+}
+
+// PushIsolatedEvalContext is a no-op when quotas are disabled.
+func (m *runtimeContextManager) PushIsolatedEvalContext(limits RuntimeResources) func() {
+	return func() {}
+}
+
 func (m *runtimeContextManager) RequireCPU(cpuAmount uint64) {
 }
 

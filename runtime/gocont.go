@@ -105,10 +105,12 @@ func (c *GoCont) RunInThread(t *Thread) (next Cont, err error) {
 		// it is run again when the thread is resumed.
 		return nil, err
 	}
-	if t.DebugHookFlags&HookFlagReturn != 0 && (err != nil || next == c.next) {
+	if (t.DebugHookFlags|t.dbgFlags)&HookFlagReturn != 0 && (err != nil || next == c.next) {
 		// A function that hands over to another continuation has not
 		// returned: that is for what it handed over to (a protected call).
-		_ = t.triggerReturn(t, c)
+		if hookErr := t.triggerReturnEvent(c); hookErr != nil && err == nil {
+			err = hookErr
+		}
 	}
 
 	if err != nil {
@@ -147,9 +149,14 @@ func (c *GoCont) DebugInfo() *DebugInfo {
 		name = "<go function>"
 	}
 	return &DebugInfo{
-		Source:      "[Go]",
-		CurrentLine: 0,
-		Name:        name,
+		Source:          "[Go]",
+		ShortSource:     "[Go]",
+		CurrentLine:     0,
+		Name:            name,
+		What:            "C",
+		LineDefined:     -1,
+		LastLineDefined: -1,
+		IsVararg:        true,
 	}
 }
 

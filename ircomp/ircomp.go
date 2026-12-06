@@ -92,13 +92,18 @@ func (kc *ConstantCompiler) ProcessCode(c ir.Code) {
 		}
 	}
 	kc.addCompiled(code.Code{
-		Name:         c.Name,
-		StartOffset:  start,
-		EndOffset:    end,
-		UpvalueCount: int16(len(c.UpvalueDests)),
-		UpNames:      c.UpNames,
-		RegCount:     int16(len(regAllocator.regs)),
-		EntryLoads:   regAllocator.entryLoads,
+		Name:            c.Name,
+		StartOffset:     start,
+		EndOffset:       end,
+		UpvalueCount:    int16(len(c.UpvalueDests)),
+		UpNames:         c.UpNames,
+		RegCount:        int16(len(regAllocator.regs)),
+		EntryLoads:      regAllocator.entryLoads,
+		LineDefined:     c.LineDefined,
+		LastLineDefined: c.LastLineDefined,
+		IsMain:          c.IsMain,
+		ParamCount:      c.ParamCount,
+		IsVararg:        c.IsVararg,
 	})
 }
 

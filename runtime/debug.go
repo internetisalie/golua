@@ -8,9 +8,17 @@ import (
 // DebugInfo contains info about a continuation that can be looked at for
 // debugging purposes (and tracebacks).
 type DebugInfo struct {
-	Source      string
-	Name        string
-	CurrentLine int32
+	Source          string
+	ShortSource     string
+	Name            string
+	NameWhat        string
+	What            string
+	LineDefined     int32
+	LastLineDefined int32
+	CurrentLine     int32
+	NumParams       uint8
+	IsVararg        bool
+	NumUps          uint8
 }
 
 // String formats the data contained in DebugInfo in a human-readable way.
@@ -21,6 +29,11 @@ func (i DebugInfo) String() string {
 // maxShortSource is the length to which shortSource cuts the names it
 // shortens.
 const maxShortSource = 59
+
+// ShortSource formats a chunk source name as Lua's short_src.
+func ShortSource(source string) string {
+	return shortSource(source)
+}
 
 // shortSource returns the name of a chunk as an error message or a traceback
 // shows it.  The first character of the name a Lua program gives a chunk can

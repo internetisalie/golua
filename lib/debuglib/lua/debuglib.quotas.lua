@@ -11,7 +11,7 @@ end
 -- function with fewer arguments than it declares is charged a few bytes more,
 -- which would hide the comparison.
 local co = coroutine.running()
-print(used(function() return debug.getinfo(co, 1, "") end) == used(function()
-    return {name="", currentline=0, source=""}
+print(used(function() return debug.getinfo(co, 1, "nl") end) == used(function()
+    return {name="", namewhat="", currentline=0}
 end))
 --> =true

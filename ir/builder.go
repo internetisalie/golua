@@ -18,17 +18,22 @@ type RegData struct {
 const regHasUpvalue uint = 1
 
 type CodeBuilder struct {
-	chunkName    string
-	registers    []RegData
-	context      lexicalContext
-	parent       *CodeBuilder
-	upvalues     []Register
-	upvalueDests []Register
-	upnames      []string
-	code         []Instruction
-	lines        []int
-	labels       []bool
-	constantPool *ConstantPool
+	chunkName       string
+	lineDefined     int32
+	lastLineDefined int32
+	isMain          bool
+	paramCount      uint8
+	isVararg        bool
+	registers       []RegData
+	context         lexicalContext
+	parent          *CodeBuilder
+	upvalues        []Register
+	upvalueDests    []Register
+	upnames         []string
+	code            []Instruction
+	lines           []int
+	labels          []bool
+	constantPool    *ConstantPool
 }
 
 func NewCodeBuilder(chunkName string, constantPool *ConstantPool) *CodeBuilder {
@@ -310,15 +315,29 @@ func (c *CodeBuilder) GetConstantIndex(k Constant) uint {
 	return c.getConstantIndex(k)
 }
 
+// SetFuncMeta records source-level metadata for the function being compiled.
+func (c *CodeBuilder) SetFuncMeta(lineDefined, lastLineDefined int32, isMain bool, paramCount uint8, isVararg bool) {
+	c.lineDefined = lineDefined
+	c.lastLineDefined = lastLineDefined
+	c.isMain = isMain
+	c.paramCount = paramCount
+	c.isVararg = isVararg
+}
+
 func (c *CodeBuilder) getCode() *Code {
 	return &Code{
-		Instructions: c.code,
-		Lines:        c.lines,
-		Constants:    c.constantPool.Constants(),
-		Registers:    c.registers,
-		UpvalueDests: c.upvalueDests,
-		UpNames:      c.upnames,
-		Name:         c.chunkName,
+		Instructions:    c.code,
+		Lines:           c.lines,
+		Constants:       c.constantPool.Constants(),
+		Registers:       c.registers,
+		UpvalueDests:    c.upvalueDests,
+		UpNames:         c.upnames,
+		Name:            c.chunkName,
+		LineDefined:     c.lineDefined,
+		LastLineDefined: c.lastLineDefined,
+		IsMain:          c.isMain,
+		ParamCount:      c.paramCount,
+		IsVararg:        c.isVararg,
 	}
 }
 

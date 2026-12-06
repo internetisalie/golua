@@ -27,7 +27,10 @@ var ErrInvalidMarshalPrefix = errors.New("Invalid marshal prefix")
 //
 // Versions start at 16, above every value type tag: a value marshalled before
 // there were versions has a type tag where the version is now.
-const marshalFormat byte = 16
+const (
+	marshalFormat    byte = 17
+	minMarshalFormat byte = 16
+)
 
 // HasMarshalPrefix returns true if the byte slice passed starts witht the magic
 // prefix for Lua marshalled values.
@@ -59,19 +62,33 @@ func UnmarshalConst(r io.Reader, budget uint64) (v Value, used uint64, err error
 	}()
 	hdr := make([]byte, len(marshalPrefix)+1)
 	_, err = io.ReadFull(r, hdr)
-	switch format := hdr[len(marshalPrefix)]; {
+	format := hdr[len(marshalPrefix)]
+	switch {
 	case !bytes.Equal(hdr[:len(marshalPrefix)], marshalPrefix):
 		err = ErrInvalidMarshalPrefix
-	case err == nil && format != marshalFormat:
-		err = fmt.Errorf("binary chunk format %d, this golua reads format %d", format, marshalFormat)
+	case err == nil && (format < minMarshalFormat || format > marshalFormat):
+		err = fmt.Errorf("binary chunk format %d, this golua reads format %d..%d", format, minMarshalFormat, marshalFormat)
 	}
 	if err != nil {
 		return
 	}
-	br := breader{r: r, budget: budget}
+	br := breader{r: r, budget: budget, format: format}
 	v = br.readConst()
+	if format < 17 {
+		// Format 16 does not say which function is the main chunk: the
+		// one the binary chunk holds is taken to be.
+		if c, ok := v.TryCode(); ok && c != nil {
+			c.IsMain = true
+		}
+	}
 	return v, budget - br.budget, br.err
 }
+
+// Flags of a marshalled local variable (code.LocalVar).
+const (
+	localFlagBox      uint8 = 1 << iota // IsBox
+	localFlagReadOnly                   // ReadOnly
+)
 
 // bwriter: helper data struture to serialise values
 type bwriter struct {
@@ -135,6 +152,8 @@ func (w *bwriter) writeCode(c *Code) {
 	for _, l := range c.entryLoads {
 		w.write(l.Up, l.Reg, l.Box)
 	}
+	w.consumeBudget(4 + 4 + 1 + 1 + 1)
+	w.write(c.LineDefined, c.LastLineDefined, c.IsMain, c.ParamCount, c.IsVararg)
 }
 
 func (w *bwriter) write(xs ...interface{}) {
@@ -183,6 +202,7 @@ type breader struct {
 	err error
 
 	budget uint64
+	format byte
 }
 
 func (r *breader) readConst() (v Value) {
@@ -269,6 +289,9 @@ func (r *breader) readCode(c *Code) {
 	c.entryLoads = make([]code.EntryLoad, sz)
 	for i := range c.entryLoads {
 		r.read(3, &c.entryLoads[i].Up, &c.entryLoads[i].Reg, &c.entryLoads[i].Box)
+	}
+	if r.format >= 17 {
+		r.read(4+4+1+1+1, &c.LineDefined, &c.LastLineDefined, &c.IsMain, &c.ParamCount, &c.IsVararg)
 	}
 }
 

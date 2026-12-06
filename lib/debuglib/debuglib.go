@@ -78,20 +78,76 @@ func getinfo(t *rt.Thread, c *rt.GoCont) (rt.Cont, error) {
 		cont = cont.Parent()
 		idx--
 	}
-	// TODO: support what arg
-	_ = what
+	if c.NArgs() >= 2+fIdx && !c.Arg(1+fIdx).IsNil() {
+		var err error
+		what, err = c.StringArg(1 + fIdx)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		what = "flnStu"
+	}
 	next := c.Next()
 	if cont == nil {
 		t.Push1(next, rt.NilValue)
-	} else if info := cont.DebugInfo(); info == nil {
-		t.Push1(next, rt.NilValue)
-	} else {
-		res := t.NewTableWithCapacity(0, 3)
-		t.SetEnv(res, "name", rt.StringValue(info.Name))
-		t.SetEnv(res, "currentline", rt.IntValue(int64(info.CurrentLine)))
-		t.SetEnv(res, "source", rt.StringValue(info.Source))
-		t.Push1(next, rt.TableValue(res))
+		return next, nil
 	}
+	info := cont.DebugInfo()
+	if info == nil {
+		t.Push1(next, rt.NilValue)
+		return next, nil
+	}
+	nfields := 0
+	for i := 0; i < len(what); i++ {
+		switch what[i] {
+		case 'S':
+			nfields += 5
+		case 'l', 'f', 't':
+			nfields++
+		case 'n', 'r':
+			nfields += 2
+		case 'u':
+			nfields += 3
+		case 'L':
+		default:
+			return nil, errors.New("invalid option")
+		}
+	}
+	res := t.NewTableWithCapacity(0, nfields)
+	for i := 0; i < len(what); i++ {
+		switch what[i] {
+		case 'S':
+			t.SetEnv(res, "source", rt.StringValue(info.Source))
+			t.SetEnv(res, "short_src", rt.StringValue(info.ShortSource))
+			t.SetEnv(res, "linedefined", rt.IntValue(int64(info.LineDefined)))
+			t.SetEnv(res, "lastlinedefined", rt.IntValue(int64(info.LastLineDefined)))
+			t.SetEnv(res, "what", rt.StringValue(info.What))
+		case 'l':
+			t.SetEnv(res, "currentline", rt.IntValue(int64(info.CurrentLine)))
+		case 'n':
+			t.SetEnv(res, "name", rt.StringValue(info.Name))
+			t.SetEnv(res, "namewhat", rt.StringValue(info.NameWhat))
+		case 'u':
+			t.SetEnv(res, "nups", rt.IntValue(int64(info.NumUps)))
+			t.SetEnv(res, "nparams", rt.IntValue(int64(info.NumParams)))
+			t.SetEnv(res, "isvararg", rt.BoolValue(info.IsVararg))
+		case 'f':
+			switch cc := cont.(type) {
+			case *rt.LuaCont:
+				t.SetEnv(res, "func", rt.FunctionValue(cc.Closure))
+			case *rt.GoCont:
+				t.SetEnv(res, "func", rt.FunctionValue(cc.GoFunction))
+			}
+		case 't':
+			t.SetEnv(res, "istailcall", rt.BoolValue(false))
+		case 'r':
+			t.SetEnv(res, "ftransfer", rt.IntValue(0))
+			t.SetEnv(res, "ntransfer", rt.IntValue(0))
+		case 'L':
+			// Active lines table (not populated yet).
+		}
+	}
+	t.Push1(next, rt.TableValue(res))
 	return next, nil
 }
 

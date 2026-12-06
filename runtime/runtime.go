@@ -6,6 +6,8 @@ import (
 	"io"
 	"os"
 	"runtime"
+	"sync"
+	"sync/atomic"
 
 	"github.com/arnodel/golua/runtime/internal/luagc"
 )
@@ -29,6 +31,16 @@ type Runtime struct {
 
 	warner         Warner // Lua 5.4 introduces a warning system, implemented by this
 	reservedGlobal bool   // when true, "global" is a reserved keyword (LUA_COMPAT_GLOBAL off)
+
+	// Runtime-wide debugger seam (zero dependency on debugger packages).
+	debugger  atomic.Pointer[debuggerHolder]
+	debugMask atomic.Uint32
+
+	// The errors being reported to the Debugger by threads in a
+	// DebugEventError callback (see Thread.CurrentError).  They are kept
+	// here rather than in each Thread, which would cost every thread.
+	debugErrMu sync.Mutex
+	debugErrs  map[*Thread]error
 
 	// This has an almost empty implementation when the noquotas build tag is
 	// set.  It should allow the compiler to compile away almost all runtime

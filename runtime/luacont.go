@@ -15,6 +15,7 @@ type LuaCont struct {
 	*Closure
 	registers      []Value
 	pc             int32
+	lastLine       int32
 	acc            []Value
 	running        bool
 	closeStackBase int
@@ -29,7 +30,7 @@ func NewLuaCont(t *Thread, clos *Closure, next Cont) *LuaCont {
 		panic("Closure not ready")
 	}
 	t.RequireArrSize(unsafe.Sizeof(Value{}), int(clos.RegCount))
-	registers := t.regPool.getIn(clos.regClass, clos.regSize, int(clos.RegCount))
+	registers := t.regPool.getIn(int(clos.regClass), int(clos.regSize), int(clos.RegCount))
 	registers[0] = ContValue(next)
 	// The upvalues the function uses: the box of one it may write or
 	// capture again, the contents of a fixed one, which cannot change while
@@ -53,7 +54,7 @@ func NewLuaCont(t *Thread, clos *Closure, next Cont) *LuaCont {
 }
 
 func (c *LuaCont) release(r *Runtime) {
-	r.regPool.releaseIn(c.regClass, c.regSize, c.registers)
+	r.regPool.releaseIn(int(c.regClass), int(c.regSize), c.registers)
 	r.ReleaseArrSize(unsafe.Sizeof(Value{}), int(c.RegCount))
 	r.luaContPool.release(c)
 	r.ReleaseSize(unsafe.Sizeof(LuaCont{}))
@@ -101,7 +102,8 @@ func (c *LuaCont) RunInThread(t *Thread) (Cont, error) {
 	pc := c.pc
 	consts := c.consts
 	lines := c.lines
-	var lastLine int32
+	lastLine := c.lastLine
+	t.syncDebugger()
 	c.running = true
 	opcodes := c.code
 	regs := c.registers
@@ -109,11 +111,11 @@ RunLoop:
 	for {
 		t.RequireCPU(1)
 
-		if t.DebugHooks.areFlagsEnabled(HookFlagLine) {
+		if dbgLineActive || t.DebugHooks.areFlagsEnabled(HookFlagLine) {
 			line := lines[pc]
 			if line > 0 && line != lastLine {
-				lastLine, c.pc = line, pc // the hook can ask where this is
-				if err := t.triggerLine(t, c, line); err != nil {
+				lastLine, c.lastLine, c.pc = line, line, pc // the hook can ask where this is
+				if err := t.triggerLineEvent(c, line); err != nil {
 					return nil, err
 				}
 			}
@@ -432,12 +434,20 @@ RunLoop:
 		case code.Type5Pfx:
 			switch opcode.GetJ() {
 			case code.OpJump:
-				pc += int32(opcode.GetOffset())
+				off := int32(opcode.GetOffset())
+				pc += off
+				if off <= 0 && t.mayHook() && t.loopedBack() {
+					lastLine, c.lastLine = 0, 0
+				}
 				continue RunLoop
 			case code.OpJumpIf:
 				test := Truth(getReg(regs, opcode.GetA()))
 				if test == opcode.GetF() {
-					pc += int32(opcode.GetOffset())
+					off := int32(opcode.GetOffset())
+					pc += off
+					if off <= 0 && t.mayHook() && t.loopedBack() {
+						lastLine, c.lastLine = 0, 0
+					}
 				} else {
 					pc++
 				}
@@ -534,14 +544,18 @@ RunLoop:
 					c.clearReg(contReg)
 				}
 
-				if t.areFlagsEnabled(HookFlagCall | HookFlagReturn) {
+				if (t.DebugHookFlags|t.dbgFlags)&(HookFlagCall|HookFlagReturn) != 0 {
+					var hookErr error
 					switch {
 					case contReg == code.ValueReg(0):
-						_ = t.triggerReturn(t, c)
+						hookErr = t.triggerReturnEvent(c)
 					case isTail:
-						_ = t.triggerTailCall(t, next)
+						hookErr = t.triggerTailCallEvent(next)
 					default:
-						_ = t.triggerCall(t, next)
+						hookErr = t.triggerCallEvent(next)
+					}
+					if hookErr != nil {
+						return nil, hookErr
 					}
 				}
 
@@ -629,7 +643,11 @@ RunLoop:
 				if !done {
 					setReg(regs, startReg, next)
 				}
-				pc = jumpAfter(opcodes, pc, !done)
+				newPC := jumpAfter(opcodes, pc, !done)
+				if newPC <= pc && t.mayHook() && t.loopedBack() {
+					lastLine, c.lastLine = 0, 0
+				}
+				pc = newPC
 				continue RunLoop
 			case code.OpPrepFor:
 				startReg, stopReg, stepReg := opcode.GetA(), opcode.GetB(), opcode.GetC()
@@ -694,7 +712,11 @@ RunLoop:
 					c.pc = pc
 					return nil, err
 				}
-				pc = jumpAfter(opcodes, pc, r != opcode.Negated())
+				newPC := jumpAfter(opcodes, pc, r != opcode.Negated())
+				if newPC <= pc && t.mayHook() && t.loopedBack() {
+					lastLine, c.lastLine = 0, 0
+				}
+				pc = newPC
 				continue RunLoop
 			case code.OpIfLt:
 				r, err := Lt(t, getReg(regs, opcode.GetB()), getReg(regs, opcode.GetC()))
@@ -702,7 +724,11 @@ RunLoop:
 					c.pc = pc
 					return nil, err
 				}
-				pc = jumpAfter(opcodes, pc, r != opcode.Negated())
+				newPC := jumpAfter(opcodes, pc, r != opcode.Negated())
+				if newPC <= pc && t.mayHook() && t.loopedBack() {
+					lastLine, c.lastLine = 0, 0
+				}
+				pc = newPC
 				continue RunLoop
 			case code.OpIfLeq:
 				r, err := le(t, getReg(regs, opcode.GetB()), getReg(regs, opcode.GetC()))
@@ -710,7 +736,11 @@ RunLoop:
 					c.pc = pc
 					return nil, err
 				}
-				pc = jumpAfter(opcodes, pc, r != opcode.Negated())
+				newPC := jumpAfter(opcodes, pc, r != opcode.Negated())
+				if newPC <= pc && t.mayHook() && t.loopedBack() {
+					lastLine, c.lastLine = 0, 0
+				}
+				pc = newPC
 				continue RunLoop
 			default:
 				panic("unsupported")
@@ -798,10 +828,21 @@ func (c *LuaCont) DebugInfo() *DebugInfo {
 	if name == "" {
 		name = "<lua function>"
 	}
+	what := "Lua"
+	if c.IsMain {
+		what = "main"
+	}
 	return &DebugInfo{
-		Source:      c.source,
-		Name:        name,
-		CurrentLine: currentLine,
+		Source:          c.source,
+		ShortSource:     shortSource(c.source),
+		Name:            name,
+		What:            what,
+		LineDefined:     c.LineDefined,
+		LastLineDefined: c.LastLineDefined,
+		CurrentLine:     currentLine,
+		NumParams:       c.ParamCount,
+		IsVararg:        c.IsVararg,
+		NumUps:          uint8(c.UpvalueCount),
 	}
 }
 

@@ -59,13 +59,18 @@ func (n NilType) ProcessConstant(p ConstantProcessor) {
 
 // Code is the type of code literals (i.e. function definitions).
 type Code struct {
-	Instructions []Instruction
-	Lines        []int
-	Constants    []Constant
-	UpvalueDests []Register
-	Registers    []RegData
-	UpNames      []string
-	Name         string
+	Instructions    []Instruction
+	Lines           []int
+	Constants       []Constant
+	UpvalueDests    []Register
+	Registers       []RegData
+	UpNames         []string
+	Name            string
+	LineDefined     int32
+	LastLineDefined int32
+	IsMain          bool
+	ParamCount      uint8
+	IsVararg        bool
 }
 
 // ProcessConstant uses the given ConstantProcessor to process the receiver.

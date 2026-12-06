@@ -20,6 +20,11 @@ type Code struct {
 	RegCount               int16    // Number of registers needed to run the code
 	UpNames                []string // Names of the upvalues
 	EntryLoads             []EntryLoad
+	LineDefined            int32 // First line of function definition (0 for main chunk)
+	LastLineDefined        int32 // Last line of function definition (0 for main chunk)
+	IsMain                 bool  // True for top-level chunk
+	ParamCount             uint8 // Number of fixed parameters
+	IsVararg               bool  // True if function accepts varargs
 }
 
 // An EntryLoad puts upvalue Up into register Reg when a frame for the code

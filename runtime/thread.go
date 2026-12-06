@@ -176,7 +176,10 @@ func (t *Thread) runContinuation(c Cont, isCall bool) (err error) {
 
 	var next Cont
 	if isCall {
-		_ = t.triggerCall(t, c)
+		t.syncDebugger()
+		if err := t.triggerCallEvent(c); err != nil {
+			return err
+		}
 	}
 	for c != nil {
 		// Checked at every continuation, so twice per call: the check is
@@ -232,6 +235,7 @@ func (t *Thread) contAfterError(c Cont, err error) (Cont, error) {
 	if p := protectedCallFor(c); p != nil {
 		return p.caught(t, rtErr), nil
 	}
+	t.triggerErrorEvent(c, rtErr)
 	return nil, rtErr
 }
 
@@ -468,6 +472,33 @@ func (t *Thread) CallContext(def RuntimeContextDef, f func() error) (ctx Runtime
 	if err != nil {
 		t.setStatus(StatusError)
 	}
+	return
+}
+
+// CallIsolatedEvalContext runs f on t inside an isolated debugger evaluation
+// context with the given resource limits (all zeros means unlimited),
+// recovering ContextTerminationError as a normal error and restoring the parent
+// context without charging it or propagating termination.
+func (t *Thread) CallIsolatedEvalContext(limits RuntimeResources, f func() error) (err error) {
+	pop := t.PushIsolatedEvalContext(limits)
+	c, h := t.CurrentCont(), t.closeStack.size()
+	if QuotasAvailable && limits != (RuntimeResources{}) {
+		t.startCont = c
+	}
+	protectedCallDepth := t.protectedCallDepth
+	defer func() {
+		t.protectedCallDepth = protectedCallDepth
+		pop()
+		if r := recover(); r != nil {
+			t.closeStack.truncate(h)
+			termErr, ok := r.(ContextTerminationError)
+			if !ok {
+				panic(r)
+			}
+			err = termErr
+		}
+	}()
+	err = t.cleanupCloseStack(c, h, f())
 	return
 }
 

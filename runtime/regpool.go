@@ -47,6 +47,13 @@ func poolClass(n int) (class, size int) {
 	return class, 1 << (class + minPoolClass)
 }
 
+// poolClass32 is poolClass for Code, which keeps the results as int32 so
+// that they pack with its other small fields.
+func poolClass32(n int) (class, size int32) {
+	c, sz := poolClass(n)
+	return int32(c), int32(sz)
+}
+
 // get returns a zeroed slice of length n.
 func (p *slicePool[T]) get(n int) []T {
 	class, size := poolClass(n)

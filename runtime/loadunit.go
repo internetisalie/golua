@@ -14,22 +14,73 @@ type Code struct {
 	code         []code.Opcode
 	lines        []int32
 	consts       []Value
-	UpvalueCount int16
 	UpNames      []string
 	RegCount     int16
+
+	// The small fields are together so that they pack: the struct is
+	// charged to quotas for every function loaded.
+	UpvalueCount    int16
+	RegCount        int16
+	ParamCount      uint8
+	IsMain          bool
+	IsVararg        bool
+	LineDefined     int32
+	LastLineDefined int32
+
+	// regClass and regSize are the register pool's class and slice size
+	// for RegCount registers, worked out once rather than at every call.
+	regClass, regSize int32
 
 	// entryLoads are the upvalues put in registers when a frame is made
 	// (code.EntryLoad).
 	entryLoads []code.EntryLoad
 
-	// regClass and regSize are the register pool's class and slice size
-	// for RegCount registers, worked out once rather than at every call.
-	regClass, regSize int
-
 	// slotCache holds a hint for each constant-key table access in the
 	// code, by opcode position, which the access reads and updates.  See
 	// slotcache.go.
 	slotCache []lookupHint
+
+	// debug holds the local variable metadata of code compiled with debug
+	// info (see WithDebugInfo), and is nil otherwise.
+	debug *codeDebug
+}
+
+// codeDebug is the local variable metadata of a function compiled with debug
+// info.  It is behind a pointer so that code compiled without it does not
+// pay for it.
+type codeDebug struct {
+	paramNames []string
+	locals     []code.LocalVar
+}
+
+// ParamNames returns the names of the fixed parameters of the function, or nil
+// if it was compiled without debug info.
+func (c *Code) ParamNames() []string {
+	if c.debug == nil {
+		return nil
+	}
+	return c.debug.paramNames
+}
+
+// Locals returns the local variable metadata of the function, or nil if it was
+// compiled without debug info.
+func (c *Code) Locals() []code.LocalVar {
+	if c.debug == nil {
+		return nil
+	}
+	return c.debug.locals
+}
+
+// newCodeDebug returns the debug metadata for the given parameter names and
+// locals, charging r for it, or nil if there is none.
+func (r *Runtime) newCodeDebug(paramNames []string, locals []code.LocalVar) *codeDebug {
+	if len(paramNames) == 0 && len(locals) == 0 {
+		return nil
+	}
+	r.RequireSize(unsafe.Sizeof(codeDebug{}))
+	r.RequireArrSize(unsafe.Sizeof(code.LocalVar{}), len(locals))
+	r.RequireArrSize(unsafe.Sizeof(""), len(paramNames))
+	return &codeDebug{paramNames: paramNames, locals: locals}
 }
 
 // RefactorConsts returns an equivalent *Code this consts "refactored", which
@@ -136,19 +187,24 @@ func (r *Runtime) LoadLuaUnit(unit *code.Unit, env Value) *Closure {
 				lines = unit.Lines[k.StartOffset:k.EndOffset]
 			}
 			c := &Code{
-				source:       unit.Source,
-				name:         k.Name,
-				code:         unit.Code[k.StartOffset:k.EndOffset],
-				lines:        lines,
-				consts:       constants,
-				UpvalueCount: k.UpvalueCount,
-				UpNames:      k.UpNames,
-				RegCount:     k.RegCount,
-				entryLoads:   k.EntryLoads,
+				source:          unit.Source,
+				name:            k.Name,
+				code:            unit.Code[k.StartOffset:k.EndOffset],
+				lines:           lines,
+				consts:          constants,
+				UpvalueCount:    k.UpvalueCount,
+				UpNames:         k.UpNames,
+				RegCount:        k.RegCount,
+				entryLoads:      k.EntryLoads,
+				LineDefined:     k.LineDefined,
+				LastLineDefined: k.LastLineDefined,
+				IsMain:          k.IsMain,
+				ParamCount:      k.ParamCount,
+				IsVararg:        k.IsVararg,
 			}
 			r.RequireArrSize(unsafe.Sizeof(lookupHint{}), len(c.code))
 			c.slotCache = make([]lookupHint, len(c.code))
-			c.regClass, c.regSize = poolClass(int(c.RegCount))
+			c.regClass, c.regSize = poolClass32(int(c.RegCount))
 			// The compiler is trusted to produce code that passes, so a
 			// failure here is a bug in it rather than an error to report.
 			if err := c.verify(); err != nil {
