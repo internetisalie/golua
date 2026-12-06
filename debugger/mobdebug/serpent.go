@@ -214,7 +214,7 @@ func (st *serializer) safestr(v rt.Value) string {
 	}
 }
 
-// quoteLuaString formats s identically to Lua's ("%q"):format(s):gsub("\010","n"):gsub("\026","\\026").
+// quoteLuaString formats s identically to Lua 5.2+'s ("%q"):format(s):gsub("\010","n"):gsub("\026","\\026").
 func quoteLuaString(s string) string {
 	var b strings.Builder
 	b.Grow(len(s) + 2)
@@ -227,10 +227,6 @@ func quoteLuaString(s string) string {
 			b.WriteByte(c)
 		case '\n':
 			b.WriteString(`\n`)
-		case '\r':
-			b.WriteString(`\r`)
-		case 0x1a: // EOF / \026
-			b.WriteString(`\026`)
 		default:
 			if c < 0x20 || c == 0x7f {
 				if i+1 < len(s) && s[i+1] >= '0' && s[i+1] <= '9' {

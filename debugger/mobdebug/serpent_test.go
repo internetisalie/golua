@@ -43,7 +43,7 @@ func TestSerpentPrimitivesAndStrings(t *testing.T) {
 		{"neg_inf", rt.FloatValue(math.Inf(-1)), "do local _=-1/0 --[[-math.huge]];return _;end", "-1/0 --[[-math.huge]]"},
 		{"nan", rt.FloatValue(math.NaN()), "do local _=0/0;return _;end", "0/0"},
 		{"plain_str", rt.StringValue("hello"), `do local _="hello";return _;end`, `"hello"`},
-		{"escaped_str", rt.StringValue("a\"b\\c\nd\re\x1af"), `do local _="a\"b\\c\nd\re\026f";return _;end`, `"a\"b\\c\nd\re\026f"`},
+		{"escaped_str", rt.StringValue("a\"b\\c\nd\re\x1af"), `do local _="a\"b\\c\nd\13e\26f";return _;end`, `"a\"b\\c\nd\13e\26f"`},
 		{"ctrl_before_digit", rt.StringValue("\x005\x00a"), `do local _="\0005\0a";return _;end`, `"\0005\0a"`},
 	}
 
