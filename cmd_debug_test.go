@@ -190,9 +190,9 @@ print("OUT=" .. tostring(out))
 	c := newCLIDebugClient(t, conn)
 	defer c.close()
 
-	// HELLO probe
+	// HELLO probe (verify capabilities.locals = true)
 	c.send("HELLO")
-	if line := c.readLine(); !strings.HasPrefix(line, "200 OK ") || !strings.Contains(line, "golua") {
+	if line := c.readLine(); !strings.HasPrefix(line, "200 OK ") || !strings.Contains(line, "golua") || !strings.Contains(line, "locals=true") {
 		t.Fatalf("HELLO = %q", line)
 	}
 
@@ -214,18 +214,25 @@ print("OUT=" .. tostring(out))
 		t.Fatalf("bp pause = %q, want 202 Paused app.lua 3", got)
 	}
 
-	// Mutate g via EXEC, then OVER to line 4 (`return g`)
-	c.send("EXEC g = 100")
+	// Inspect local parameter `n` via STACK (enabled by rt.WithDebugInfo() in CLI)
+	c.send("STACK -- {maxlevel=1}")
+	stackInBump := c.readLine()
+	if !strings.HasPrefix(stackInBump, "200 OK ") || !strings.Contains(stackInBump, `n={5,"5"}`) {
+		t.Fatalf("STACK in bump = %q, want local n={5,\"5\"}", stackInBump)
+	}
+
+	// Mutate global g and local parameter n via EXEC, then OVER to line 4 (`return g`)
+	c.send("EXEC g = 100; n = 7")
 	_ = c.readLengthPrefixed("200 OK ")
 	c.send("OVER")
 	c.expectOK()
 	if got := c.readLine(); got != "202 Paused app.lua 4" {
 		t.Fatalf("OVER pause = %q, want 202 Paused app.lua 4", got)
 	}
-	c.send("EXEC return g")
+	c.send("EXEC return g, n")
 	evalBody := c.readLengthPrefixed("200 OK ")
-	if !strings.Contains(evalBody, "105") {
-		t.Fatalf("EXEC return g = %q, want 105", evalBody)
+	if !strings.Contains(evalBody, "107") || !strings.Contains(evalBody, "7") {
+		t.Fatalf("EXEC return g, n = %q, want 107 and 7", evalBody)
 	}
 
 	// Enable OUTPUT stdout c (copy to both controller and process stdout)
@@ -234,15 +241,15 @@ print("OUT=" .. tostring(out))
 	c.send("RUN")
 	c.expectOK()
 	outBody := c.readLengthPrefixed("204 Output stdout ")
-	if !strings.Contains(outBody, "OUT=105") {
-		t.Fatalf("204 Output stdout = %q, want OUT=105", outBody)
+	if !strings.Contains(outBody, "OUT=107") {
+		t.Fatalf("204 Output stdout = %q, want OUT=107", outBody)
 	}
 
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("golua exited with error: %v\nstderr: %s", err, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "OUT=105") {
-		t.Fatalf("process stdout = %q, want OUT=105", stdout.String())
+	if !strings.Contains(stdout.String(), "OUT=107") {
+		t.Fatalf("process stdout = %q, want OUT=107", stdout.String())
 	}
 }
 

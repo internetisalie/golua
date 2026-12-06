@@ -38,9 +38,20 @@ import (
 //     instruction that may run code (a call, an operation with a possible
 //     metamethod, a __close), which could change the cell.
 func LowerCells(c Code) Code {
+	return lowerCells(c, true)
+}
+
+// LowerCellsNoCache lowers cells to explicit NewBox/Load/Store instructions
+// without straight-line caching, so mutating a boxed local or upvalue via
+// debug.setlocal/setupvalue or debugger EXEC takes effect immediately.
+func LowerCellsNoCache(c Code) Code {
+	return lowerCells(c, false)
+}
+
+func lowerCells(c Code, cache bool) Code {
 	regs := c.Registers
 	isCell := func(r Register) bool { return regs[r].IsCell }
-	fixed := func(r Register) bool { return regs[r].IsFixed }
+	fixed := func(r Register) bool { return cache && regs[r].IsFixed }
 	e := NewEdits(c)
 
 	// Fixed upvalues whose contents the function reads are loaded at entry,
@@ -104,6 +115,9 @@ func LowerCells(c Code) Code {
 	// stretch.
 	known := map[Register]Register{}
 	holding := func(u Register) (Register, bool) {
+		if !cache {
+			return 0, false
+		}
 		if t, ok := entry[u]; ok {
 			return t, true
 		}

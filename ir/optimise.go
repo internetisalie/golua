@@ -11,7 +11,23 @@ type Pass func(Code) Code
 // first works out which registers are fixed (markFixed), which for cells
 // needs the whole chunk, so that the passes can rely on it.
 func Optimise(consts []Constant, passes ...Pass) []Constant {
-	consts = markFixed(consts)
+	return ApplyPasses(markFixed(consts), passes...)
+}
+
+// StripLocals is a pass that drops the local variable metadata (Locals and
+// ParamNames) of a function, for code compiled without debug info: nothing
+// then pays for it, at compile time, in binary chunks or in memory quotas.
+// It should come first, so that the other passes need not maintain it.
+func StripLocals(c Code) Code {
+	c.Locals = nil
+	c.ParamNames = nil
+	return c
+}
+
+// ApplyPasses applies the passes, in order, to every function in consts without
+// running markFixed. Used for debug-info compilation where upvalues and locals
+// must remain live and mutable via debug.setlocal/setupvalue and debugger EXEC.
+func ApplyPasses(consts []Constant, passes ...Pass) []Constant {
 	out := make([]Constant, len(consts))
 	for i, k := range consts {
 		if c, ok := k.(*Code); ok {

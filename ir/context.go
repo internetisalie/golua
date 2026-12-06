@@ -33,9 +33,10 @@ func (d GlobalDeclType) StripLegacy() GlobalDeclType {
 }
 
 type lexicalScope struct {
-	reg    map[Name]taggedReg     // maps variable names to registers
-	label  map[Name]labelWithLine // maps label names to labels
-	height int                    // This is the height of the close stack in this scope
+	reg       map[Name]taggedReg     // maps variable names to registers
+	label     map[Name]labelWithLine // maps label names to labels
+	height    int                    // This is the height of the close stack in this scope
+	localIdxs []int                  // indices into CodeBuilder.locals declared in this scope
 
 	// Global variable tracking for Lua 5.5
 	globalDecls        map[Name]GlobalDeclType // tracks declared globals in this scope

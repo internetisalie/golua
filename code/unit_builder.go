@@ -67,6 +67,12 @@ func (c *Builder) Offset() uint {
 	return uint(len(c.code))
 }
 
+// Len returns the current number of emitted opcodes without checking or
+// clearing jump label state.
+func (c *Builder) Len() uint {
+	return uint(len(c.code))
+}
+
 // AddConstant adds a constant.
 func (c *Builder) AddConstant(k Constant) {
 	c.constants = append(c.constants, k)

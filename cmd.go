@@ -109,6 +109,9 @@ func (c *luaCmd) run() (retcode int) {
 	if c.reservedGlobal {
 		rtOpts = append(rtOpts, rt.WithReservedGlobal())
 	}
+	if debugEnabled {
+		rtOpts = append(rtOpts, rt.WithDebugInfo())
+	}
 	r := rt.New(nil, rtOpts...)
 	c.pushContext(r)
 

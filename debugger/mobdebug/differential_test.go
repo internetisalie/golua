@@ -1096,66 +1096,82 @@ io.write(table.concat(lines, ","))
 			}
 			pucLines := strings.TrimSpace(string(out))
 
-			// Collect golua stepping line sequence via debugger.Hub StepInto.
-			r, cleanup := newTestRuntime()
-			defer cleanup()
-			hub := debugger.NewHub(debugger.Config{BaseDir: dir})
-			hub.Attach("main", r)
-			hub.BeginSession(true)
-
-			clos, err := r.CompileAndLoadLuaChunk("@"+path, []byte(sc.src), rt.TableValue(r.GlobalEnv()))
-			if err != nil {
-				t.Fatalf("compile golua: %v", err)
-			}
-			done := make(chan error, 1)
-			go func() {
-				done <- rt.Call(r.MainThread(), rt.FunctionValue(clos), nil, rt.NewTerminationWith(nil, 0, false))
-			}()
-
-			var goLines []string
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			for {
-				select {
-				case ev := <-hub.Events():
-					goLines = append(goLines, strconv.Itoa(int(ev.Line)))
-					_ = hub.StepInto(0)
-				case err := <-done:
-					if err != nil {
-						t.Fatalf("golua err: %v", err)
+			// Collect golua stepping line sequence via debugger.Hub StepInto in both
+			// release (default) and WithDebugInfo() compilation modes.
+			for _, mode := range []struct {
+				name      string
+				debugInfo bool
+			}{
+				{"release", false},
+				{"debugInfo", true},
+			} {
+				t.Run(mode.name, func(t *testing.T) {
+					var opts []rt.RuntimeOption
+					if mode.debugInfo {
+						opts = append(opts, rt.WithDebugInfo())
 					}
-					goto finished
-				case <-ctx.Done():
-					t.Fatal("timed out stepping script")
-				}
-			}
-		finished:
-			hub.Done()
-			gotLines := strings.Join(goLines, ",")
-			// Log exact comparison (documents compiler line-table differences such as
-			// PUC Lua attributing CLOSURE/TFORLOOP to closing `end` lines vs golua
-			// attributing them to the `function`/`for` header lines).
-			t.Logf("PUC lines:   %s", pucLines)
-			t.Logf("golua lines: %s", gotLines)
-			if len(goLines) == 0 {
-				t.Fatal("golua produced zero line events")
-			}
-			if sc.wantExact && gotLines != pucLines {
-				t.Errorf("exact line sequence mismatch: golua=%s, PUC=%s", gotLines, pucLines)
-			}
-			// Every non-`end` executable statement line visited by PUC Lua must also
-			// be visited by golua.
-			srcLines := strings.Split(sc.src, "\n")
-			pucUnique := uniqueSet(strings.Split(pucLines, ","))
-			goUnique := uniqueSet(goLines)
-			for ln := range pucUnique {
-				n, err := strconv.Atoi(ln)
-				if err == nil && n >= 1 && n <= len(srcLines) && strings.TrimSpace(srcLines[n-1]) == "end" {
-					continue // PUC Lua attributes CLOSURE / TFORLOOP to `end` lines; golua uses the header line.
-				}
-				if !goUnique[ln] {
-					t.Errorf("executable line %s visited by PUC Lua (%s) was skipped by golua (%s)", ln, pucLines, gotLines)
-				}
+					r := rt.New(nil, opts...)
+					cleanup := lib.LoadAll(r)
+					defer cleanup()
+					hub := debugger.NewHub(debugger.Config{BaseDir: dir})
+					hub.Attach("main", r)
+					hub.BeginSession(true)
+
+					clos, err := r.CompileAndLoadLuaChunk("@"+path, []byte(sc.src), rt.TableValue(r.GlobalEnv()))
+					if err != nil {
+						t.Fatalf("compile golua: %v", err)
+					}
+					done := make(chan error, 1)
+					go func() {
+						done <- rt.Call(r.MainThread(), rt.FunctionValue(clos), nil, rt.NewTerminationWith(nil, 0, false))
+					}()
+
+					var goLines []string
+					ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+					defer cancel()
+					for {
+						select {
+						case ev := <-hub.Events():
+							goLines = append(goLines, strconv.Itoa(int(ev.Line)))
+							_ = hub.StepInto(0)
+						case err := <-done:
+							if err != nil {
+								t.Fatalf("golua err: %v", err)
+							}
+							goto finished
+						case <-ctx.Done():
+							t.Fatal("timed out stepping script")
+						}
+					}
+				finished:
+					hub.Done()
+					gotLines := strings.Join(goLines, ",")
+					// Log exact comparison (documents compiler line-table differences such as
+					// PUC Lua attributing CLOSURE/TFORLOOP to closing `end` lines vs golua
+					// attributing them to the `function`/`for` header lines).
+					t.Logf("PUC lines:         %s", pucLines)
+					t.Logf("golua[%s] lines: %s", mode.name, gotLines)
+					if len(goLines) == 0 {
+						t.Fatal("golua produced zero line events")
+					}
+					if sc.wantExact && gotLines != pucLines {
+						t.Errorf("exact line sequence mismatch: golua=%s, PUC=%s", gotLines, pucLines)
+					}
+					// Every non-`end` executable statement line visited by PUC Lua must also
+					// be visited by golua.
+					srcLines := strings.Split(sc.src, "\n")
+					pucUnique := uniqueSet(strings.Split(pucLines, ","))
+					goUnique := uniqueSet(goLines)
+					for ln := range pucUnique {
+						n, err := strconv.Atoi(ln)
+						if err == nil && n >= 1 && n <= len(srcLines) && strings.TrimSpace(srcLines[n-1]) == "end" {
+							continue // PUC Lua attributes CLOSURE / TFORLOOP to `end` lines; golua uses the header line.
+						}
+						if !goUnique[ln] {
+							t.Errorf("executable line %s visited by PUC Lua (%s) was skipped by golua (%s)", ln, pucLines, gotLines)
+						}
+					}
+				})
 			}
 		})
 	}
@@ -1315,3 +1331,193 @@ after_yield = v + 2
 		})
 	}
 }
+
+// TestDifferentialLocalsAndExecAgainstMobDebugLua compares STACK local variable
+// tables (parameters, shadowed locals, varargs) and EXEC local reads/mutations
+// between golua (with rt.WithDebugInfo()) and stock mobdebug.lua v0.805 on PUC Lua,
+// and verifies Lunar's LuaDebugValueParser parses golua's STACK payload cleanly.
+func TestDifferentialLocalsAndExecAgainstMobDebugLua(t *testing.T) {
+	luaBin := findPUCLua(t)
+	requireLuaSocket(t, luaBin)
+	mdPath := mobdebugLuaPath(t)
+
+	dir := t.TempDir()
+	sharedBody := `local function work(a, ...)
+  local x = 10
+  do
+    local x = 20
+    local sum = a + x
+    _G.out_sum = sum
+  end
+  _G.out_outer = x
+  return ...
+end
+local v1, v2 = work(5, "alpha", "beta")
+_G.out_va = v1 .. "," .. v2
+`
+	pucPath := filepath.Join(dir, "locals_diff.lua")
+	goPath := filepath.Join(dir, "locals_diff_golua.lua")
+
+	type localsResult struct {
+		locals    map[string]string
+		execRead  string
+		finalOut  string
+		stackCode string
+	}
+
+	runSession := func(t *testing.T, conn net.Conn, baseDir, scriptName string) localsResult {
+		t.Helper()
+		c := newTestClient(t, conn)
+		defer c.close()
+
+		if !strings.HasSuffix(baseDir, "/") {
+			baseDir += "/"
+		}
+		c.send("BASEDIR " + baseDir)
+		c.expectOK()
+		// Break on line 6 (`local sum = a + x`) inside the `do` block (line 1 is start()/comment).
+		c.send("SETB " + scriptName + " 6")
+		c.expectOK()
+		c.send("RUN")
+		c.expectOK()
+		if got := c.readLine(); got != "202 Paused "+scriptName+" 6" {
+			t.Fatalf("pause = %q, want 202 Paused %s 6", got, scriptName)
+		}
+
+		c.send("STACK -- {maxlevel=1}")
+		stackLine := c.readLine()
+		if !strings.HasPrefix(stackLine, "200 OK ") {
+			t.Fatalf("STACK = %q", stackLine)
+		}
+		stackCode := strings.TrimPrefix(stackLine, "200 OK ")
+		stackTbl := parseSerpentLua(t, stackCode).AsTable()
+		frame1 := stackTbl.Get(rt.IntValue(1)).AsTable()
+		localsTbl := frame1.Get(rt.IntValue(2)).AsTable()
+		gotLocals := make(map[string]string)
+		for _, key := range []string{"a", "x", "(vararg 1)", "(vararg 2)"} {
+			entry := localsTbl.Get(rt.StringValue(key))
+			if entry.Type() == rt.TableType {
+				gotLocals[key] = entry.AsTable().Get(rt.IntValue(2)).AsString()
+			}
+		}
+
+		c.send("EXEC return a, x, ...")
+		execRead := c.readLengthPrefixed("200 OK ")
+
+		// Mutate inner x -> 200 and parameter a -> 50 via EXEC
+		c.send("EXEC a = 50; x = 200")
+		_ = c.readLengthPrefixed("200 OK ")
+
+		// Break on line 13 (`_G.out_va = ...`) after work returns to verify final globals
+		c.send("SETB " + scriptName + " 13")
+		c.expectOK()
+		c.send("RUN")
+		c.expectOK()
+		if got := c.readLine(); got != "202 Paused "+scriptName+" 13" {
+			t.Fatalf("pause 2 = %q, want 202 Paused %s 13", got, scriptName)
+		}
+		c.send("EXEC return _G.out_sum, _G.out_outer")
+		finalOut := c.readLengthPrefixed("200 OK ")
+
+		c.send("DONE")
+		return localsResult{
+			locals:    gotLocals,
+			execRead:  execRead,
+			finalOut:  finalOut,
+			stackCode: stackCode,
+		}
+	}
+
+	// 1. Run PUC Lua + mobdebug.lua v0.805
+	lnPUC, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen PUC: %v", err)
+	}
+	defer lnPUC.Close()
+	_, portStr, _ := net.SplitHostPort(lnPUC.Addr().String())
+
+	pucSrc := fmt.Sprintf("local md = dofile(%q); md.start('127.0.0.1', %s)\n%s", mdPath, portStr, sharedBody)
+	if err := os.WriteFile(pucPath, []byte(pucSrc), 0644); err != nil {
+		t.Fatalf("write PUC script: %v", err)
+	}
+	cmd := exec.Command(luaBin, pucPath)
+	var pucOut bytes.Buffer
+	cmd.Stdout = &pucOut
+	cmd.Stderr = &pucOut
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start PUC Lua: %v", err)
+	}
+	_ = lnPUC.(*net.TCPListener).SetDeadline(time.Now().Add(5 * time.Second))
+	pucConn, err := lnPUC.Accept()
+	if err != nil {
+		_ = cmd.Process.Kill()
+		t.Fatalf("accept PUC: %v (output: %s)", err, pucOut.String())
+	}
+	pucRes := runSession(t, pucConn, dir, "locals_diff.lua")
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("PUC exited with error: %v (output: %s)", err, pucOut.String())
+	}
+
+	// 2. Run golua with rt.WithDebugInfo()
+	lnGo, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen golua: %v", err)
+	}
+	defer lnGo.Close()
+
+	goSrc := "-- header line\n" + sharedBody
+	if err := os.WriteFile(goPath, []byte(goSrc), 0644); err != nil {
+		t.Fatalf("write golua script: %v", err)
+	}
+	r := rt.New(nil, rt.WithDebugInfo())
+	cleanup := lib.LoadAll(r)
+	defer cleanup()
+
+	hub := debugger.NewHub(debugger.Config{})
+	hub.Attach("main", r)
+	srv := mobdebug.NewServer(hub)
+	defer srv.Close()
+
+	goAccepted := make(chan net.Conn, 1)
+	go func() {
+		if conn, err := lnGo.Accept(); err == nil {
+			goAccepted <- conn
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := srv.Connect(ctx, lnGo.Addr().String()); err != nil {
+		t.Fatalf("golua Connect: %v", err)
+	}
+	clos, err := r.CompileAndLoadLuaChunk("@"+goPath, []byte(goSrc), rt.TableValue(r.GlobalEnv()))
+	if err != nil {
+		t.Fatalf("compile golua: %v", err)
+	}
+	vmDone := make(chan error, 1)
+	go func() {
+		vmDone <- rt.Call(r.MainThread(), rt.FunctionValue(clos), nil, rt.NewTerminationWith(nil, 0, false))
+	}()
+	goRes := runSession(t, <-goAccepted, dir, "locals_diff_golua.lua")
+	if err := <-vmDone; err != nil {
+		t.Fatalf("golua VM err: %v", err)
+	}
+
+	// Verify exact parity between golua and PUC Lua + mobdebug.lua v0.805!
+	for _, key := range []string{"a", "x", "(vararg 1)", "(vararg 2)"} {
+		if goRes.locals[key] != pucRes.locals[key] || goRes.locals[key] == "" {
+			t.Errorf("STACK local %q mismatch: golua=%q, PUC=%q", key, goRes.locals[key], pucRes.locals[key])
+		}
+	}
+	if goRes.execRead != pucRes.execRead {
+		t.Errorf("EXEC return a, x, ... mismatch: golua=%q, PUC=%q", goRes.execRead, pucRes.execRead)
+	}
+	if goRes.finalOut != pucRes.finalOut {
+		t.Errorf("EXEC mutated out_sum/out_outer mismatch: golua=%q, PUC=%q", goRes.finalOut, pucRes.finalOut)
+	}
+
+	// Verify Lunar's LuaDebugValueParser parses golua's STACK-with-locals payload with 0 skips!
+	if _, skipped, err := lunarParseChunk(goRes.stackCode); err != nil || len(skipped) > 0 {
+		t.Errorf("Lunar parser failed on STACK-with-locals: err=%v skipped=%v payload=%s", err, skipped, goRes.stackCode)
+	}
+}
+

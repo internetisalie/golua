@@ -849,3 +849,170 @@ func (c *LuaCont) DebugInfo() *DebugInfo {
 func (c *LuaCont) clearReg(reg code.Reg) {
 	c.registers[reg] = NilValue
 }
+
+// LocalSlot describes an active local variable in a LuaCont stack frame.
+// Index is the 1-based positive index compatible with debug.getlocal / debug.setlocal.
+type LocalSlot struct {
+	Index int
+	Name  string
+	Value Value
+}
+
+// activePC returns the PC to use when querying active locals in c.
+// For the currently executing frame (c.running == true), c.pc is the current
+// instruction. For caller frames (c.running == false), OpCall already advanced
+// c.pc past the call and argument words, so c.pc - 1 is the suspended call.
+func (c *LuaCont) activePC() int32 {
+	pc := c.pc
+	if !c.running && pc > 0 {
+		pc--
+	}
+	return pc
+}
+
+func (c *LuaCont) readLocalVar(lv code.LocalVar) Value {
+	val := c.registers[lv.Reg]
+	if lv.IsBox {
+		if cell, ok := val.iface.(Cell); ok {
+			return cell.get()
+		}
+	}
+	return val
+}
+
+func (c *LuaCont) writeLocalVar(lv code.LocalVar, newVal Value) {
+	if lv.IsBox {
+		if cell, ok := c.registers[lv.Reg].iface.(Cell); ok {
+			cell.set(newVal)
+			return
+		}
+	}
+	c.registers[lv.Reg] = newVal
+}
+
+// ActiveLocals returns all named local variables (excluding internal "..." vararg
+// storage) active at c's current PC, in declaration order with 1-based indices.
+func (c *LuaCont) ActiveLocals() []LocalSlot {
+	if c == nil || c.Closure == nil || c.Code == nil || len(c.Locals()) == 0 || len(c.registers) == 0 {
+		return nil
+	}
+	pc := c.activePC()
+	var slots []LocalSlot
+	idx := 0
+	for _, lv := range c.Locals() {
+		if lv.Name == "..." {
+			continue
+		}
+		if pc >= lv.StartPC && pc < lv.EndPC {
+			idx++
+			if int(lv.Reg) < len(c.registers) {
+				slots = append(slots, LocalSlot{
+					Index: idx,
+					Name:  lv.Name,
+					Value: c.readLocalVar(lv),
+				})
+			}
+		}
+	}
+	return slots
+}
+
+// Varargs returns a copy of the vararg values active in c, if c is a vararg
+// function whose vararg register is live at the current PC.
+func (c *LuaCont) Varargs() []Value {
+	arr := c.varargSlice()
+	if len(arr) == 0 {
+		return nil
+	}
+	out := make([]Value, len(arr))
+	copy(out, arr)
+	return out
+}
+
+func (c *LuaCont) varargSlice() []Value {
+	if c == nil || c.Closure == nil || c.Code == nil || !c.IsVararg || len(c.registers) == 0 {
+		return nil
+	}
+	pc := c.activePC()
+	for _, lv := range c.Locals() {
+		if lv.Name != "..." {
+			continue
+		}
+		if pc >= lv.StartPC && pc < lv.EndPC && int(lv.Reg) < len(c.registers) {
+			if arr, ok := c.readLocalVar(lv).iface.([]Value); ok {
+				return arr
+			}
+		}
+	}
+	return nil
+}
+
+// GetLocal returns the name and value of the local variable at 1-based index
+// (positive for named locals, negative for varargs: -1 is the first vararg).
+func (c *LuaCont) GetLocal(index int) (string, Value, bool) {
+	if c == nil || c.Closure == nil || c.Code == nil || len(c.registers) == 0 || index == 0 {
+		return "", NilValue, false
+	}
+	if index < 0 {
+		arr := c.varargSlice()
+		i := -index - 1
+		if i < 0 || i >= len(arr) {
+			return "", NilValue, false
+		}
+		return "(vararg)", arr[i], true
+	}
+	pc := c.activePC()
+	cur := 0
+	for _, lv := range c.Locals() {
+		if lv.Name == "..." {
+			continue
+		}
+		if pc >= lv.StartPC && pc < lv.EndPC {
+			cur++
+			if cur == index {
+				if int(lv.Reg) >= len(c.registers) {
+					return "", NilValue, false
+				}
+				return lv.Name, c.readLocalVar(lv), true
+			}
+		}
+	}
+	return "", NilValue, false
+}
+
+// SetLocal sets the local variable at 1-based index (positive for named locals,
+// negative for varargs) to val and returns its name and true if found.
+func (c *LuaCont) SetLocal(index int, val Value) (string, bool) {
+	if c == nil || c.Closure == nil || c.Code == nil || len(c.registers) == 0 || index == 0 {
+		return "", false
+	}
+	if index < 0 {
+		arr := c.varargSlice()
+		i := -index - 1
+		if i < 0 || i >= len(arr) {
+			return "", false
+		}
+		arr[i] = val
+		return "(vararg)", true
+	}
+	pc := c.activePC()
+	cur := 0
+	for _, lv := range c.Locals() {
+		if lv.Name == "..." {
+			continue
+		}
+		if pc >= lv.StartPC && pc < lv.EndPC {
+			cur++
+			if cur == index {
+				// A read-only local shares its register with another
+				// variable, which writing it would change too.
+				if lv.ReadOnly || int(lv.Reg) >= len(c.registers) {
+					return "", false
+				}
+				c.writeLocalVar(lv, val)
+				return lv.Name, true
+			}
+		}
+	}
+	return "", false
+}

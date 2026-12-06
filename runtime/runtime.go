@@ -31,6 +31,7 @@ type Runtime struct {
 
 	warner         Warner // Lua 5.4 introduces a warning system, implemented by this
 	reservedGlobal bool   // when true, "global" is a reserved keyword (LUA_COMPAT_GLOBAL off)
+	debugInfo      bool   // when true, compile chunks with debug-friendly IR and full local lifetimes
 
 	// Runtime-wide debugger seam (zero dependency on debugger packages).
 	debugger  atomic.Pointer[debuggerHolder]
@@ -57,6 +58,7 @@ type Runtime struct {
 type runtimeOptions struct {
 	regPoolSize       uint
 	reservedGlobal    bool
+	debugInfo         bool
 	runtimeContextDef *RuntimeContextDef
 }
 
@@ -99,6 +101,16 @@ func WithReservedGlobal() RuntimeOption {
 	}
 }
 
+// WithDebugInfo enables debug-friendly compilation on the Runtime: IR passes
+// that elide locals or cache upvalues/cells are skipped and named locals keep
+// their registers reserved for their full lexical scope so debuggers and
+// debug.getlocal/setlocal can inspect and mutate every in-scope local.
+func WithDebugInfo() RuntimeOption {
+	return func(rtOpts *runtimeOptions) {
+		rtOpts.debugInfo = true
+	}
+}
+
 // New returns a new pointer to a Runtime with the given stdout.
 func New(stdout io.Writer, opts ...RuntimeOption) *Runtime {
 	rtOpts := defaultRuntimeOptions
@@ -111,6 +123,7 @@ func New(stdout io.Writer, opts ...RuntimeOption) *Runtime {
 		registry:       NewTable(),
 		warner:         NewLogWarner(os.Stderr, "Lua warning: "),
 		reservedGlobal: rtOpts.reservedGlobal,
+		debugInfo:      rtOpts.debugInfo,
 		regPool:        mkValuePool(rtOpts.regPoolSize),
 		argsPool:       mkValuePool(rtOpts.regPoolSize),
 	}
@@ -151,6 +164,18 @@ func (r *Runtime) SetRegistry(k, v Value) {
 // MainThread returns the runtime's main thread.
 func (r *Runtime) MainThread() *Thread {
 	return r.mainThread
+}
+
+// SetDebugInfo toggles debug-friendly compilation for subsequent chunks
+// compiled on this Runtime.
+func (r *Runtime) SetDebugInfo(enabled bool) {
+	r.debugInfo = enabled
+}
+
+// DebugInfoEnabled reports whether debug-friendly compilation is enabled on
+// this Runtime.
+func (r *Runtime) DebugInfoEnabled() bool {
+	return r.debugInfo
 }
 
 // SetStringMeta sets the runtime's string metatable (all strings in a runtime

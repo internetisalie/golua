@@ -488,9 +488,23 @@ func (r *Runtime) compileLuaStat(name string, stat *ast.BlockStat, statSize uint
 	// Optimise the IR and compile it to code.  Hoisted constants take
 	// registers over whole loops, so a function that runs out of registers
 	// with them is compiled again without them.
-	unit, err := compileIR(name, kidx, ir.Optimise(constants, ir.PropagateCopies, ir.HoistConstants, ir.LowerCells))
-	if errors.Is(err, ircomp.ErrNotEnoughRegisters) {
-		unit, err = compileIR(name, kidx, ir.Optimise(constants, ir.PropagateCopies, ir.LowerCells))
+	var unit *code.Unit
+	if r.debugInfo {
+		debugConsts := ir.ApplyPasses(constants, ir.LowerCellsNoCache)
+		unit, err = compileIR(name, kidx, debugConsts, true)
+		if errors.Is(err, ircomp.ErrNotEnoughRegisters) {
+			// Fall back to live-only register lifetimes on 250+ local functions.
+			unit, err = compileIR(name, kidx, debugConsts, false)
+		}
+		if errors.Is(err, ircomp.ErrNotEnoughRegisters) {
+			unit, err = compileIR(name, kidx, ir.Optimise(constants, ir.PropagateCopies, ir.LowerCells), false)
+		}
+	} else {
+		// Without debug info, local variable metadata is dropped first.
+		unit, err = compileIR(name, kidx, ir.Optimise(constants, ir.StripLocals, ir.PropagateCopies, ir.HoistConstants, ir.LowerCells), false)
+		if errors.Is(err, ircomp.ErrNotEnoughRegisters) {
+			unit, err = compileIR(name, kidx, ir.Optimise(constants, ir.StripLocals, ir.PropagateCopies, ir.LowerCells), false)
+		}
 	}
 	if err != nil {
 		return nil, 0, err
@@ -502,8 +516,9 @@ func (r *Runtime) compileLuaStat(name string, stat *ast.BlockStat, statSize uint
 
 // compileIR compiles IR constants to a code unit whose main function is the
 // constant kidx.
-func compileIR(name string, kidx uint, constants []ir.Constant) (*code.Unit, error) {
+func compileIR(name string, kidx uint, constants []ir.Constant, debugLifetimes bool) (*code.Unit, error) {
 	kc := ircomp.NewConstantCompiler(constants, code.NewBuilder(name))
+	kc.SetDebugLifetimes(debugLifetimes)
 	kc.QueueConstant(kidx)
 	return kc.CompileQueue()
 }

@@ -154,6 +154,22 @@ func (w *bwriter) writeCode(c *Code) {
 	}
 	w.consumeBudget(4 + 4 + 1 + 1 + 1)
 	w.write(c.LineDefined, c.LastLineDefined, c.IsMain, c.ParamCount, c.IsVararg)
+	locals, paramNames := c.Locals(), c.ParamNames()
+	w.consumeBudget(8 + 10*uint64(len(locals)))
+	w.write(int64(len(locals)))
+	for _, lv := range locals {
+		w.writeString(lv.Name)
+		// The last byte was a bool IsBox, and is now flags, of which IsBox
+		// is bit 0, so that what was written before reads the same.
+		var flags uint8
+		if lv.IsBox {
+			flags |= localFlagBox
+		}
+		if lv.ReadOnly {
+			flags |= localFlagReadOnly
+		}
+		w.write(lv.Reg, lv.StartPC, lv.EndPC, flags)
+	}
 }
 
 func (w *bwriter) write(xs ...interface{}) {
@@ -292,6 +308,22 @@ func (r *breader) readCode(c *Code) {
 	}
 	if r.format >= 17 {
 		r.read(4+4+1+1+1, &c.LineDefined, &c.LastLineDefined, &c.IsMain, &c.ParamCount, &c.IsVararg)
+		r.read(8, &sz)
+		if r.err != nil {
+			return
+		}
+		if sz < 0 || uint64(sz) > (^uint64(0))/10 {
+			r.err = errors.New("invalid local count")
+			return
+		}
+		if sz > 0 {
+			r.consumeBudget(10 * uint64(sz))
+			c.Locals = make([]code.LocalVar, sz)
+			for i := range c.Locals {
+				c.Locals[i].Name = r.readString()
+				r.read(0, &c.Locals[i].Reg, &c.Locals[i].StartPC, &c.Locals[i].EndPC, &c.Locals[i].IsBox)
+			}
+		}
 	}
 }
 

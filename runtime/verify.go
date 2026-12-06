@@ -44,6 +44,14 @@ func (c *Code) verify() error {
 	if len(c.code) == 0 {
 		return fmt.Errorf("no code")
 	}
+	for _, lv := range c.Locals {
+		switch {
+		case lv.Reg == 0 || int(lv.Reg) >= int(c.RegCount):
+			return fmt.Errorf("local %q register %d outside the frame (%d registers)", lv.Name, lv.Reg, c.RegCount)
+		case lv.StartPC < 0 || lv.EndPC < lv.StartPC || int(lv.EndPC) > len(c.code):
+			return fmt.Errorf("local %q PC range [%d, %d) outside code length %d", lv.Name, lv.StartPC, lv.EndPC, len(c.code))
+		}
+	}
 	// First the opcodes and the operand words of calls, which are not
 	// opcodes and must be known before jump targets can be checked.
 	operand := make([]bool, len(c.code))

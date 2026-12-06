@@ -38,16 +38,58 @@ import (
 // the whole function,
 // and first, which gives it slot 0.  Registers that receive upvalues are
 // taken by ProcessCode before anything else and left alone here.
+type lifetimeResult struct {
+	code       ir.Code
+	firstInstr []int // index in code.Instructions of first live instruction (-1 if unused)
+	lastInstr  []int // index in code.Instructions right AFTER last live instruction (-1 if unused)
+}
+
 func computeLifetimes(c ir.Code) ir.Code {
+	return computeLifetimesWithDebug(c, false).code
+}
+
+func computeLifetimesWithDebug(c ir.Code, debugLifetimes bool) lifetimeResult {
 	instrs := make([]ir.Instruction, 0, len(c.Instructions))
 	lines := make([]int, 0, len(c.Lines))
+	var cleanPos []int
+	if len(c.Locals) > 0 {
+		cleanPos = make([]int, len(c.Instructions)+1)
+	}
 	for i, instr := range c.Instructions {
+		if cleanPos != nil {
+			cleanPos[i] = len(instrs)
+		}
 		switch instr.(type) {
 		case ir.TakeRegister, ir.ReleaseRegister:
 			continue
 		}
 		instrs = append(instrs, instr)
 		lines = append(lines, c.Lines[i])
+	}
+	if cleanPos != nil {
+		cleanPos[len(c.Instructions)] = len(instrs)
+	}
+
+	var cleanLocals []ir.LocalVar
+	if len(c.Locals) > 0 {
+		cleanLocals = make([]ir.LocalVar, len(c.Locals))
+		for i, lv := range c.Locals {
+			start := lv.StartInstr
+			if start < 0 {
+				start = 0
+			} else if start >= len(cleanPos) {
+				start = len(cleanPos) - 1
+			}
+			end := lv.EndInstr
+			if end < start {
+				end = start
+			} else if end >= len(cleanPos) {
+				end = len(cleanPos) - 1
+			}
+			lv.StartInstr = cleanPos[start]
+			lv.EndInstr = cleanPos[end]
+			cleanLocals[i] = lv
+		}
 	}
 
 	// first and last are positions: 2i for a read by instruction i, 2i+1
@@ -91,6 +133,29 @@ func computeLifetimes(c ir.Code) ir.Code {
 			}
 		}
 	}
+
+	isUpvalue := make([]bool, n)
+	for _, r := range c.UpvalueDests {
+		if int(r) < n {
+			isUpvalue[r] = true
+		}
+	}
+	if debugLifetimes && len(instrs) > 0 {
+		maxPos := 2*len(instrs) - 1
+		for _, lv := range cleanLocals {
+			r := lv.Reg
+			if r == 0 || int(r) >= n || isUpvalue[r] {
+				continue
+			}
+			if lv.EndInstr > lv.StartInstr {
+				endPos := min(2*lv.EndInstr-1, maxPos)
+				startPos := min(2*lv.StartInstr, endPos)
+				at(r, startPos)
+				at(r, endPos)
+			}
+		}
+	}
+
 	first[0], last[0] = 0, 2*len(instrs)-1
 	for _, r := range c.UpvalueDests {
 		last[r] = -1
@@ -116,14 +181,57 @@ func computeLifetimes(c ir.Code) ir.Code {
 			}
 		}
 	}
+
+	cleanToOutStart := make([]int, len(instrs)+1)
+	cleanToOutEnd := make([]int, len(instrs))
 	for i, instr := range instrs {
 		takes(2 * i)    // live into the block, or read first
 		releases(2 * i) // read for the last time
 		takes(2*i + 1)  // written first
+		cleanToOutStart[i] = len(out)
 		emit(instr, lines[i])
+		cleanToOutEnd[i] = len(out)
 		releases(2*i + 1) // written for the last time, or live out
 	}
+	cleanToOutStart[len(instrs)] = len(out)
+
+	if len(cleanLocals) > 0 {
+		for i := range cleanLocals {
+			cleanLocals[i].StartInstr = cleanToOutStart[cleanLocals[i].StartInstr]
+			cleanLocals[i].EndInstr = cleanToOutStart[cleanLocals[i].EndInstr]
+		}
+		c.Locals = cleanLocals
+	}
+
+	firstInstr := make([]int, n)
+	lastInstr := make([]int, n)
+	for r := 0; r < n; r++ {
+		if first[r] <= last[r] && len(instrs) > 0 {
+			fi := first[r] / 2
+			li := last[r] / 2
+			if fi < 0 {
+				fi = 0
+			} else if fi >= len(instrs) {
+				fi = len(instrs) - 1
+			}
+			if li < fi {
+				li = fi
+			} else if li >= len(instrs) {
+				li = len(instrs) - 1
+			}
+			firstInstr[r] = cleanToOutStart[fi]
+			lastInstr[r] = cleanToOutEnd[li]
+		} else {
+			firstInstr[r] = -1
+			lastInstr[r] = -1
+		}
+	}
+
 	c.Instructions = slices.Clip(out)
 	c.Lines = slices.Clip(outLines)
-	return c
+	return lifetimeResult{
+		code:       c,
+		firstInstr: firstInstr,
+		lastInstr:  lastInstr,
+	}
 }

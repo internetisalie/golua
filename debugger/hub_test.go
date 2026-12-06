@@ -800,3 +800,166 @@ func TestMultiVMPauseAllAndThreadSwitching(t *testing.T) {
 		t.Fatalf("attach/detach = (%d, %d), want (1, 1)", attachCount.Load(), detachCount.Load())
 	}
 }
+
+func TestHubLocalsStackEvalAndWatches(t *testing.T) {
+	r := rt.New(io.Discard, rt.WithDebugInfo())
+	t.Cleanup(lib.LoadAll(r))
+
+	hub := debugger.NewHub(debugger.Config{})
+	if !hub.HasLocals() {
+		t.Fatalf("expected HasLocals() == true")
+	}
+	hub.Attach("main", r)
+	hub.BeginSession(true)
+
+	src := `local function inner(p, ...)
+	local x = 10
+	local cap = 1
+	local function getCap() return cap end
+	do
+		local x = 20
+		local tag = "in-block"
+		_G.res1 = p + x + cap
+	end
+	_G.res2 = x + cap + getCap()
+	return ...
+end
+
+local function outer()
+	local callerLocal = 50
+	local a, b = inner(5, "va1", "va2")
+	_G.callerFinal = callerLocal
+	_G.vaOut = a .. ":" .. b
+end
+
+local function watchLoop()
+	local total = 0
+	for i = 1, 5 do
+		total = total + i
+	end
+	_G.loopTotal = total
+end
+
+outer()
+watchLoop()
+`
+	done := runAsync(r, "@locals_hub.lua", src)
+	ctx, cancel := waitCtx(t)
+	defer cancel()
+
+	// Entry pause
+	if _, err := hub.WaitPaused(ctx, 0); err != nil {
+		t.Fatalf("entry pause: %v", err)
+	}
+	// Breakpoint on line 8 (`_G.res1 = p + x + cap`) inside inner's `do` block
+	if err := hub.SetBreakpoint("locals_hub.lua", 8); err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.Continue(0); err != nil {
+		t.Fatal(err)
+	}
+	ev, err := hub.WaitPaused(ctx, 0)
+	if err != nil || ev.Line != 8 {
+		t.Fatalf("bp line 8: (%+v, %v)", ev, err)
+	}
+
+	// Inspect STACK frames[0] (inner) and frames[1] (outer)
+	frames, err := hub.Stack(0)
+	if err != nil || len(frames) < 2 {
+		t.Fatalf("Stack: len=%d err=%v", len(frames), err)
+	}
+	findVar := func(vars []debugger.VarEntry, name string) (debugger.VarEntry, bool) {
+		var found debugger.VarEntry
+		ok := false
+		for _, v := range vars {
+			if v.Name == name {
+				found = v
+				ok = true
+			}
+		}
+		return found, ok
+	}
+	if v, ok := findVar(frames[0].Locals, "p"); !ok || v.Value.AsInt() != 5 {
+		t.Fatalf("frame[0] local p = (%+v, %v), want 5", v, ok)
+	}
+	if v, ok := findVar(frames[0].Locals, "x"); !ok || v.Value.AsInt() != 20 {
+		t.Fatalf("frame[0] shadowed local x = (%+v, %v), want 20 (all: %+v)", v, ok, frames[0].Locals)
+	}
+	if v, ok := findVar(frames[0].Locals, "tag"); !ok || v.Value.AsString() != "in-block" {
+		t.Fatalf("frame[0] dead-but-in-scope local tag = (%+v, %v), want in-block", v, ok)
+	}
+	if v, ok := findVar(frames[0].Locals, "(vararg 1)"); !ok || v.Value.AsString() != "va1" {
+		t.Fatalf("frame[0] (vararg 1) = (%+v, %v), want va1", v, ok)
+	}
+	if v, ok := findVar(frames[0].Locals, "(vararg 2)"); !ok || v.Value.AsString() != "va2" {
+		t.Fatalf("frame[0] (vararg 2) = (%+v, %v), want va2", v, ok)
+	}
+	if v, ok := findVar(frames[1].Locals, "callerLocal"); !ok || v.Value.AsInt() != 50 {
+		t.Fatalf("frame[1] callerLocal = (%+v, %v), want 50 (all: %+v)", v, ok, frames[1].Locals)
+	}
+
+	// EXEC: read shadowed local x (inner=20), mutate inner x -> 200, boxed cap -> 7,
+	// read varargs via `return ...`, and mutate caller frame (frame=2) local `callerLocal` -> 500!
+	vals, err := hub.Eval(0, "return x, cap, ...", 1)
+	if err != nil || len(vals) != 4 || vals[0].AsInt() != 20 || vals[1].AsInt() != 1 || vals[2].AsString() != "va1" || vals[3].AsString() != "va2" {
+		t.Fatalf("Eval frame 1 return x, cap, ... = (%v, %v)", vals, err)
+	}
+	if _, err := hub.Eval(0, "x = 200; cap = 7", 1); err != nil {
+		t.Fatalf("Eval mutate frame 1: %v", err)
+	}
+	if vals2, err := hub.Eval(0, "callerLocal = callerLocal + 450; return callerLocal", 2); err != nil || len(vals2) != 1 || vals2[0].AsInt() != 500 {
+		t.Fatalf("Eval frame 2 callerLocal = (%v, %v)", vals2, err)
+	}
+
+	// Add a watch on local loop variable `i == 4`, remove breakpoint, and continue.
+	if err := hub.DeleteBreakpoint("locals_hub.lua", 8); err != nil {
+		t.Fatal(err)
+	}
+	wid, err := hub.AddWatch("i == 4")
+	if err != nil {
+		t.Fatalf("AddWatch: %v", err)
+	}
+	if err := hub.Continue(0); err != nil {
+		t.Fatal(err)
+	}
+	wev, err := hub.WaitPaused(ctx, 0)
+	if err != nil || wev.Reason != debugger.StopWatch || wev.WatchIndex != wid {
+		t.Fatalf("expected watch %d pause on i == 4, got (%+v, %v)", wid, wev, err)
+	}
+	if wvals, err := hub.Eval(0, "return i, total", 1); err != nil || len(wvals) != 2 || wvals[0].AsInt() != 4 || wvals[1].AsInt() != 6 {
+		t.Fatalf("Eval at watch pause = (%v, %v), want (4, 6)", wvals, err)
+	}
+
+	// Remove watch and let program finish.
+	if err := hub.RemoveWatch(wid); err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.Continue(0); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("script failed: %v", err)
+	}
+
+	// Check mutated results propagated to Lua execution!
+	// res1 = p(5) + inner x(200) + cap(7) = 212
+	// res2 = outer x(10) + cap(7) + getCap()(7) = 24
+	// callerFinal = 500, vaOut = "va1:va2", loopTotal = 15
+	env := r.GlobalEnv()
+	if got := env.Get(rt.StringValue("res1")).AsInt(); got != 212 {
+		t.Fatalf("res1 = %d, want 212", got)
+	}
+	if got := env.Get(rt.StringValue("res2")).AsInt(); got != 24 {
+		t.Fatalf("res2 = %d, want 24", got)
+	}
+	if got := env.Get(rt.StringValue("callerFinal")).AsInt(); got != 500 {
+		t.Fatalf("callerFinal = %d, want 500", got)
+	}
+	if got := env.Get(rt.StringValue("vaOut")).AsString(); got != "va1:va2" {
+		t.Fatalf("vaOut = %q, want va1:va2", got)
+	}
+	if got := env.Get(rt.StringValue("loopTotal")).AsInt(); got != 15 {
+		t.Fatalf("loopTotal = %d, want 15", got)
+	}
+}
+

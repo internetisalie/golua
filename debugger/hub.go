@@ -56,9 +56,8 @@ func NewHub(cfg Config) *Hub {
 }
 
 // HasLocals reports whether local variable inspection is available.
-// Returns false in Phases 2-4; enabled in Phase 5.
 func (h *Hub) HasLocals() bool {
-	return false
+	return true
 }
 
 // Events returns the channel delivering primary PauseInfo notifications
@@ -917,7 +916,6 @@ func (tgt *target) OnEvent(t *rt.Thread, c rt.Cont, event rt.DebugEvent, line in
 		var (
 			shouldPause bool
 			reason      StopReason
-			displayFile string
 		)
 
 		// 1. Suspend / initial pause / step checks.
@@ -965,8 +963,7 @@ func (tgt *target) OnEvent(t *rt.Thread, c rt.Cont, event rt.DebugEvent, line in
 		// 2. Breakpoint check (O(1) line map lookup before path normalization).
 		if !shouldPause && h.bpCount > 0 {
 			if files := h.breakpoints[line]; len(files) > 0 {
-				var key string
-				displayFile, key = tgt.normalizeContPath(c, baseDir, caseInsensitive)
+				_, key := tgt.normalizeContPath(c, baseDir, caseInsensitive)
 				if _, hit := files[key]; hit {
 					shouldPause = true
 					reason = StopBreakpoint
@@ -1000,16 +997,13 @@ func (tgt *target) OnEvent(t *rt.Thread, c rt.Cont, event rt.DebugEvent, line in
 			return nil
 		}
 
-		if displayFile == "" {
-			displayFile, _ = tgt.normalizeContPath(c, baseDir, caseInsensitive)
-		}
-		return tgt.pause(t, c, reason, displayFile, line, watchIdx, startGen)
+		return tgt.pause(t, c, reason, line, watchIdx, startGen)
 	}
 
 	return nil
 }
 
-func (tgt *target) pause(t *rt.Thread, c rt.Cont, reason StopReason, file string, line int32, watchIdx int, startGen uint64) error {
+func (tgt *target) pause(t *rt.Thread, c rt.Cont, reason StopReason, line int32, watchIdx int, startGen uint64) error {
 	h := tgt.hub
 	resumeAccounting := tgt.rt.SuspendAccounting()
 	defer resumeAccounting()
@@ -1023,6 +1017,8 @@ func (tgt *target) pause(t *rt.Thread, c rt.Cont, reason StopReason, file string
 		h.mu.Unlock()
 		return nil
 	}
+
+	file, _ := tgt.normalizeContPath(c, h.baseDir, h.cfg.CaseInsensitive)
 
 	isSecondary := tgt.pauseAllSecondary && reason == StopSuspend
 	pausedDone := make(chan struct{})

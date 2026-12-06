@@ -97,10 +97,17 @@ func (e *Edits) NewRegister(data RegData) Register {
 func (e *Edits) Apply(c Code) Code {
 	out := make([]Instruction, 0, len(c.Instructions)+len(e.inserts))
 	lines := make([]int, 0, len(c.Instructions)+len(e.inserts))
+	var posMap []int
+	if len(c.Locals) > 0 {
+		posMap = make([]int, len(c.Instructions)+1)
+	}
 	for i := 0; i <= len(c.Instructions); i++ {
 		for _, in := range e.inserts[i] {
 			out = append(out, in)
 			lines = append(lines, 0)
+		}
+		if posMap != nil {
+			posMap[i] = len(out)
 		}
 		if i == len(c.Instructions) || e.deleted[i] {
 			continue
@@ -135,6 +142,27 @@ func (e *Edits) Apply(c Code) Code {
 	}
 	c.Instructions = out
 	c.Lines = lines
+	if len(c.Locals) > 0 {
+		locals := make([]LocalVar, len(c.Locals))
+		for i, lv := range c.Locals {
+			start := lv.StartInstr
+			if start < 0 {
+				start = 0
+			} else if start >= len(posMap) {
+				start = len(posMap) - 1
+			}
+			end := lv.EndInstr
+			if end < start {
+				end = start
+			} else if end >= len(posMap) {
+				end = len(posMap) - 1
+			}
+			lv.StartInstr = posMap[start]
+			lv.EndInstr = posMap[end]
+			locals[i] = lv
+		}
+		c.Locals = locals
+	}
 	if len(e.added) > 0 {
 		c.Registers = append(c.Registers[:len(c.Registers):len(c.Registers)], e.added...)
 	}

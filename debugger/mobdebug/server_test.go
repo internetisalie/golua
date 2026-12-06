@@ -551,6 +551,9 @@ func TestServerMultiVMHelloThreadsThread(t *testing.T) {
 	if !caps.Get(rt.StringValue("threads")).AsBool() {
 		t.Errorf("capabilities.threads = false, want true")
 	}
+	if !caps.Get(rt.StringValue("locals")).AsBool() {
+		t.Errorf("capabilities.locals = false, want true")
+	}
 
 	// Break on botA/main.lua line 3 under PauseAll
 	client.send("SETB botA/main.lua 3")

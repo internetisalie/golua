@@ -57,6 +57,21 @@ func (n NilType) ProcessConstant(p ConstantProcessor) {
 	p.ProcessNil(n)
 }
 
+// LocalVar records the IR register and instruction range [StartInstr, EndInstr)
+// of a declared local variable (or internal "..." vararg holder).
+type LocalVar struct {
+	Name       string
+	Reg        Register
+	StartInstr int
+	EndInstr   int
+
+	// ReadOnly is set when a pass has made the local share its register
+	// with another variable (e.g. copy propagation reading it through its
+	// source): it can be read there, but writing it would change the
+	// other variable too.
+	ReadOnly bool
+}
+
 // Code is the type of code literals (i.e. function definitions).
 type Code struct {
 	Instructions    []Instruction
@@ -65,6 +80,7 @@ type Code struct {
 	UpvalueDests    []Register
 	Registers       []RegData
 	UpNames         []string
+	Locals          []LocalVar
 	Name            string
 	LineDefined     int32
 	LastLineDefined int32

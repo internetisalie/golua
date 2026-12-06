@@ -30,6 +30,7 @@ type CodeBuilder struct {
 	upvalues        []Register
 	upvalueDests    []Register
 	upnames         []string
+	locals          []LocalVar
 	code            []Instruction
 	lines           []int
 	labels          []bool
@@ -160,6 +161,12 @@ func (c *CodeBuilder) PopContext() {
 	if top.reg == nil {
 		panic("Cannot pop empty context")
 	}
+	endInstr := len(c.code)
+	for _, idx := range top.localIdxs {
+		if c.locals[idx].EndInstr < 0 {
+			c.locals[idx].EndInstr = endInstr
+		}
+	}
 	c.emitTruncate(context.top())
 	c.context = context
 	c.emitClearReg(top)
@@ -230,9 +237,24 @@ func (c *CodeBuilder) EmitJump(lblName Name, line int) bool {
 	return false
 }
 
+func isInternalLocalName(name Name) bool {
+	return len(name) >= 2 && name[0] == '<' && name[len(name)-1] == '>'
+}
+
 func (c *CodeBuilder) DeclareLocal(name Name, reg Register) {
 	c.registers[reg].IsLocal = true
 	c.context.addToTop(name, reg)
+	if !isInternalLocalName(name) && len(c.context) > 0 {
+		idx := len(c.locals)
+		c.locals = append(c.locals, LocalVar{
+			Name:       string(name),
+			Reg:        reg,
+			StartInstr: len(c.code),
+			EndInstr:   -1,
+		})
+		top := &c.context[len(c.context)-1]
+		top.localIdxs = append(top.localIdxs, idx)
+	}
 }
 
 // DeclareGlobal records an explicit global variable declaration in the current scope
@@ -325,6 +347,12 @@ func (c *CodeBuilder) SetFuncMeta(lineDefined, lastLineDefined int32, isMain boo
 }
 
 func (c *CodeBuilder) getCode() *Code {
+	endInstr := len(c.code)
+	for i := range c.locals {
+		if c.locals[i].EndInstr < 0 {
+			c.locals[i].EndInstr = endInstr
+		}
+	}
 	return &Code{
 		Instructions:    c.code,
 		Lines:           c.lines,
@@ -332,6 +360,7 @@ func (c *CodeBuilder) getCode() *Code {
 		Registers:       c.registers,
 		UpvalueDests:    c.upvalueDests,
 		UpNames:         c.upnames,
+		Locals:          c.locals,
 		Name:            c.chunkName,
 		LineDefined:     c.lineDefined,
 		LastLineDefined: c.lastLineDefined,

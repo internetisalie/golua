@@ -13,6 +13,7 @@ var configPtn = regexp.MustCompile(`^-- config: *([a-z]+(?:,[a-z]+)*) *[\n\r]`)
 
 var configOptions = map[string]rt.RuntimeOption{
 	"reservedglobal": rt.WithReservedGlobal(),
+	"debuginfo":      rt.WithDebugInfo(),
 }
 
 func extractConfig(source []byte) ([]rt.RuntimeOption, error) {

@@ -11,14 +11,29 @@ type Constant interface {
 	ShortString() string
 }
 
+// LocalVar describes a local variable's register slot and active bytecode PC
+// range [StartPC, EndPC).
+type LocalVar struct {
+	Name    string
+	Reg     uint8
+	StartPC int32
+	EndPC   int32
+	IsBox   bool
+
+	// ReadOnly is set for a local that shares its register with another
+	// variable (see ir.LocalVar.ReadOnly): debug.setlocal must not write it.
+	ReadOnly bool
+}
+
 // Code is a constant representing a chunk of code.  It doesn't contain any
 // actual opcodes, but refers to a range in the code unit it belongs to.
 type Code struct {
-	Name                   string   // Name of the function (if it has one)
-	StartOffset, EndOffset uint     // Where to find the opcode in the code Unit this belongs to
-	UpvalueCount           int16    // Number of upvalues
-	RegCount               int16    // Number of registers needed to run the code
-	UpNames                []string // Names of the upvalues
+	Name                   string     // Name of the function (if it has one)
+	StartOffset, EndOffset uint       // Where to find the opcode in the code Unit this belongs to
+	UpvalueCount           int16      // Number of upvalues
+	RegCount               int16      // Number of registers needed to run the code
+	UpNames                []string   // Names of the upvalues
+	Locals                 []LocalVar // Local variable debug metadata
 	EntryLoads             []EntryLoad
 	LineDefined            int32 // First line of function definition (0 for main chunk)
 	LastLineDefined        int32 // Last line of function definition (0 for main chunk)

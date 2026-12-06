@@ -2,6 +2,7 @@ package debuglib
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/arnodel/golua/lib/packagelib"
@@ -24,6 +25,8 @@ func load(r *rt.Runtime) (rt.Value, func()) {
 
 		r.SetEnvGoFunc(pkg, "gethook", gethook, 1, false, rt.NoYieldAcross),
 		r.SetEnvGoFunc(pkg, "getinfo", getinfo, 3, false, rt.NoYieldAcross),
+		r.SetEnvGoFunc(pkg, "getlocal", getlocal, 3, false, rt.NoYieldAcross),
+		r.SetEnvGoFunc(pkg, "setlocal", setlocal, 4, false, rt.NoYieldAcross),
 		r.SetEnvGoFunc(pkg, "getupvalue", getupvalue, 2, false, rt.NoYieldAcross),
 		r.SetEnvGoFunc(pkg, "setupvalue", setupvalue, 3, false, rt.NoYieldAcross),
 		r.SetEnvGoFunc(pkg, "upvaluejoin", upvaluejoin, 4, false, rt.NoYieldAcross),
@@ -148,6 +151,119 @@ func getinfo(t *rt.Thread, c *rt.GoCont) (rt.Cont, error) {
 		}
 	}
 	t.Push1(next, rt.TableValue(res))
+	return next, nil
+}
+
+func findStackCont(thread *rt.Thread, level int64) (rt.Cont, bool) {
+	if level < 0 {
+		return nil, false
+	}
+	cont := thread.CurrentCont()
+	for level > 0 && cont != nil {
+		cont = cont.Parent()
+		level--
+	}
+	if cont == nil || cont.DebugInfo() == nil {
+		return nil, false
+	}
+	return cont, true
+}
+
+func getlocal(t *rt.Thread, c *rt.GoCont) (rt.Cont, error) {
+	if err := c.Check1Arg(); err != nil {
+		return nil, err
+	}
+	thread, ok := c.Arg(0).TryThread()
+	argOffset := 0
+	if ok {
+		argOffset = 1
+	} else {
+		thread = t
+	}
+	if err := c.CheckNArgs(argOffset + 2); err != nil {
+		return nil, err
+	}
+	idx, err := c.IntArg(argOffset + 1)
+	if err != nil {
+		return nil, err
+	}
+	next := c.Next()
+	fArg := c.Arg(argOffset)
+	if fArg.Type() == rt.FunctionType {
+		if clos, ok := fArg.TryClosure(); ok && clos.Code != nil {
+			if idx >= 1 && idx <= int64(clos.Code.ParamCount) {
+				cur := int64(0)
+				for _, lv := range clos.Code.Locals() {
+					if lv.Name == "..." {
+						continue
+					}
+					cur++
+					if cur == idx {
+						t.Push1(next, rt.StringValue(lv.Name))
+						return next, nil
+					}
+				}
+			}
+		}
+		t.Push1(next, rt.NilValue)
+		return next, nil
+	}
+	level, err := c.IntArg(argOffset)
+	if err != nil {
+		return nil, err
+	}
+	cont, ok := findStackCont(thread, level)
+	if !ok {
+		return nil, fmt.Errorf("bad argument #%d to 'debug.getlocal' (level out of range)", argOffset+1)
+	}
+	if lc, ok := cont.(*rt.LuaCont); ok {
+		if name, val, found := lc.GetLocal(int(idx)); found {
+			t.Push(next, rt.StringValue(name), val)
+			return next, nil
+		}
+	}
+	t.Push1(next, rt.NilValue)
+	return next, nil
+}
+
+func setlocal(t *rt.Thread, c *rt.GoCont) (rt.Cont, error) {
+	if err := c.Check1Arg(); err != nil {
+		return nil, err
+	}
+	thread, ok := c.Arg(0).TryThread()
+	argOffset := 0
+	if ok {
+		argOffset = 1
+	} else {
+		thread = t
+	}
+	if err := c.CheckNArgs(argOffset + 2); err != nil {
+		return nil, err
+	}
+	level, err := c.IntArg(argOffset)
+	if err != nil {
+		return nil, err
+	}
+	idx, err := c.IntArg(argOffset + 1)
+	if err != nil {
+		return nil, err
+	}
+	val := rt.NilValue
+	if c.NArgs() > argOffset+2 {
+		val = c.Arg(argOffset + 2)
+	}
+	cont, ok := findStackCont(thread, level)
+	if !ok {
+		return nil, fmt.Errorf("bad argument #%d to 'debug.setlocal' (level out of range)", argOffset+1)
+	}
+	next := c.Next()
+	if lc, ok := cont.(*rt.LuaCont); ok {
+		if name, found := lc.SetLocal(int(idx), val); found {
+			t.Push1(next, rt.StringValue(name))
+			return next, nil
+		}
+	}
+	t.Push1(next, rt.NilValue)
 	return next, nil
 }
 

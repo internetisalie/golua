@@ -15,6 +15,7 @@ type Code struct {
 	lines        []int32
 	consts       []Value
 	UpNames      []string
+	Locals       []code.LocalVar
 	RegCount     int16
 
 	// The small fields are together so that they pack: the struct is
@@ -196,6 +197,9 @@ func (r *Runtime) LoadLuaUnit(unit *code.Unit, env Value) *Closure {
 			if unit.Lines != nil {
 				lines = unit.Lines[k.StartOffset:k.EndOffset]
 			}
+			if len(k.Locals) > 0 {
+				r.RequireArrSize(unsafe.Sizeof(code.LocalVar{}), len(k.Locals))
+			}
 			c := &Code{
 				source:          unit.Source,
 				name:            k.Name,
@@ -204,6 +208,7 @@ func (r *Runtime) LoadLuaUnit(unit *code.Unit, env Value) *Closure {
 				consts:          constants,
 				UpvalueCount:    k.UpvalueCount,
 				UpNames:         k.UpNames,
+				Locals:          k.Locals,
 				RegCount:        k.RegCount,
 				entryLoads:      k.EntryLoads,
 				LineDefined:     k.LineDefined,

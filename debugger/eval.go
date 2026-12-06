@@ -43,12 +43,24 @@ func findFrameEnv(r *rt.Runtime, clos *rt.Closure) rt.Value {
 	return rt.TableValue(r.GlobalEnv())
 }
 
-// Phase 5 extension points for local lookup/assignment in frame proxy _ENV.
-func lookupFrameLocal(_ *rt.LuaCont, _ string) (rt.Value, bool) {
+func lookupFrameLocal(lc *rt.LuaCont, name string) (rt.Value, bool) {
+	slots := lc.ActiveLocals()
+	for i := len(slots) - 1; i >= 0; i-- {
+		if slots[i].Name == name {
+			return slots[i].Value, true
+		}
+	}
 	return rt.NilValue, false
 }
 
-func assignFrameLocal(_ *rt.LuaCont, _ string, _ rt.Value) bool {
+func assignFrameLocal(lc *rt.LuaCont, name string, val rt.Value) bool {
+	slots := lc.ActiveLocals()
+	for i := len(slots) - 1; i >= 0; i-- {
+		if slots[i].Name == name {
+			_, ok := lc.SetLocal(slots[i].Index, val)
+			return ok
+		}
+	}
 	return false
 }
 
@@ -156,8 +168,12 @@ func evalChunkOnVM(
 		if err != nil {
 			return err
 		}
+		var evalArgs []rt.Value
+		if lc, ok := targetCont.(*rt.LuaCont); ok {
+			evalArgs = lc.Varargs()
+		}
 		term := rt.NewTerminationWith(nil, 0, true)
-		if err := rt.Call(evalThread, rt.FunctionValue(clos), nil, term); err != nil {
+		if err := rt.Call(evalThread, rt.FunctionValue(clos), evalArgs, term); err != nil {
 			return err
 		}
 		etc := term.Etc()
@@ -194,12 +210,16 @@ func evalWatchesOnVM(
 
 	env := buildFrameEnv(r, pausedThread, cont, cfgEnv)
 	envVal := rt.TableValue(env)
+	var evalArgs []rt.Value
+	if lc, ok := cont.(*rt.LuaCont); ok {
+		evalArgs = lc.Varargs()
+	}
 
 	for _, w := range watches {
 		var matched bool
 		err := evalThread.CallIsolatedEvalContext(limits, func() error {
 			clos := r.LoadLuaUnit(w.unit, envVal)
-			val, callErr := rt.Call1(evalThread, rt.FunctionValue(clos))
+			val, callErr := rt.Call1(evalThread, rt.FunctionValue(clos), evalArgs...)
 			if callErr != nil {
 				return callErr
 			}

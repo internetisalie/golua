@@ -91,10 +91,34 @@ func (tgt *target) collectStack(top rt.Cont, baseDir string, caseInsensitive boo
 	return frames
 }
 
-// collectLocals is the Phase 5 extension point for local variable inspection.
-// In Phases 2-4 (before compiler local variable metadata is added), it returns nil.
-func collectLocals(_ *rt.LuaCont) []VarEntry {
-	return nil
+func collectLocals(lc *rt.LuaCont) []VarEntry {
+	if lc == nil {
+		return nil
+	}
+	slots := lc.ActiveLocals()
+	varargs := lc.Varargs()
+	if len(slots) == 0 && len(varargs) == 0 {
+		return nil
+	}
+	locals := make([]VarEntry, 0, len(slots)+len(varargs))
+	for _, s := range slots {
+		if s.Name == "" || s.Name[0] == '(' {
+			continue
+		}
+		locals = append(locals, VarEntry{
+			Name:    s.Name,
+			Value:   s.Value,
+			Display: SafeValueDisplay(s.Value),
+		})
+	}
+	for i, v := range varargs {
+		locals = append(locals, VarEntry{
+			Name:    fmt.Sprintf("(vararg %d)", i+1),
+			Value:   v,
+			Display: SafeValueDisplay(v),
+		})
+	}
+	return locals
 }
 
 func collectUpvalues(clos *rt.Closure) []VarEntry {

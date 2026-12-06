@@ -6,12 +6,13 @@ import (
 )
 
 type ConstantCompiler struct {
-	builder       *code.Builder
-	constants     []ir.Constant
-	constantMap   map[uint]int
-	compiledCount int
-	queue         []uint
-	offset        int
+	builder        *code.Builder
+	constants      []ir.Constant
+	constantMap    map[uint]int
+	compiledCount  int
+	queue          []uint
+	offset         int
+	debugLifetimes bool
 }
 
 var _ ir.ConstantProcessor = (*ConstantCompiler)(nil)
@@ -23,6 +24,12 @@ func NewConstantCompiler(constants []ir.Constant, cc *code.Builder) *ConstantCom
 		constantMap: make(map[uint]int),
 	}
 	return kc
+}
+
+// SetDebugLifetimes controls whether named local variables keep their physical
+// registers reserved for their entire lexical scope.
+func (kc *ConstantCompiler) SetDebugLifetimes(enabled bool) {
+	kc.debugLifetimes = enabled
 }
 
 // ProcessFloat compiles a Float.
@@ -54,7 +61,8 @@ func (kc *ConstantCompiler) ProcessNil(k ir.NilType) {
 // business: it computes them first, from liveness, whatever markers the code
 // may carry.
 func (kc *ConstantCompiler) ProcessCode(c ir.Code) {
-	c = computeLifetimes(c)
+	lr := computeLifetimesWithDebug(c, kc.debugLifetimes)
+	c = lr.code
 	start := kc.builder.Offset()
 	regAllocator := &regAllocator{
 		registers:   c.Registers,
@@ -78,11 +86,59 @@ func (kc *ConstantCompiler) ProcessCode(c ir.Code) {
 		ConstantCompiler: kc,
 		regAllocator:     regAllocator,
 	}
+	var instrPC []int32
+	if len(c.Locals) > 0 {
+		instrPC = make([]int32, len(c.Instructions)+1)
+	}
 	for i, instr := range c.Instructions {
+		if instrPC != nil {
+			instrPC[i] = int32(kc.builder.Len() - start)
+		}
 		ic.line = c.Lines[i]
 		instr.ProcessInstr(ic)
 	}
 	end := kc.builder.Offset()
+	if instrPC != nil {
+		instrPC[len(c.Instructions)] = int32(end - start)
+	}
+
+	var codeLocals []code.LocalVar
+	if len(c.Locals) > 0 {
+		codeLocals = make([]code.LocalVar, 0, len(c.Locals))
+		for _, lv := range c.Locals {
+			if int(lv.Reg) >= len(regAllocator.allocations) {
+				continue
+			}
+			alloc := regAllocator.allocations[lv.Reg]
+			if !alloc.done || alloc.r.Idx() == 0 {
+				continue
+			}
+			fi, li := lr.firstInstr[lv.Reg], lr.lastInstr[lv.Reg]
+			if fi < 0 || li < 0 {
+				continue
+			}
+			lexStart := instrPC[lv.StartInstr]
+			lexEnd := instrPC[lv.EndInstr]
+			liveStart := instrPC[fi]
+			liveEnd := instrPC[li]
+			startPC := max(lexStart, liveStart)
+			endPC := min(lexEnd, liveEnd)
+			if startPC < endPC {
+				codeLocals = append(codeLocals, code.LocalVar{
+					Name:     lv.Name,
+					Reg:      alloc.r.Idx(),
+					StartPC:  startPC,
+					EndPC:    endPC,
+					IsBox:    c.Registers[lv.Reg].IsCell,
+					ReadOnly: lv.ReadOnly,
+				})
+			}
+		}
+		if len(codeLocals) == 0 {
+			codeLocals = nil
+		}
+	}
+
 	// The upvalues some opcode uses as a box go in their registers when the
 	// frame is made; a fixed one that is only read is there as its contents.
 	for i, r := range c.UpvalueDests {
@@ -97,6 +153,7 @@ func (kc *ConstantCompiler) ProcessCode(c ir.Code) {
 		EndOffset:       end,
 		UpvalueCount:    int16(len(c.UpvalueDests)),
 		UpNames:         c.UpNames,
+		Locals:          codeLocals,
 		RegCount:        int16(len(regAllocator.regs)),
 		EntryLoads:      regAllocator.entryLoads,
 		LineDefined:     c.LineDefined,
