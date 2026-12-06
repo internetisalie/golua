@@ -11,6 +11,7 @@ import (
 	"io/ioutil"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -121,6 +122,11 @@ func (c *luaCmd) run() (retcode int) {
 	// Run finalizers before we exit
 	defer r.Close(nil)
 
+	// reportUncaught forwards an error that ended the program to an attached
+	// debug controller (MobDebug "401 Error in Execution"). It must run before
+	// the deferred dbgSrv.Close so the event is flushed on the socket.
+	reportUncaught := func(error) {}
+
 	if debugEnabled {
 		baseDir := c.debugBaseDir
 		if baseDir == "" && c.workDir != "" {
@@ -135,14 +141,17 @@ func (c *luaCmd) run() (retcode int) {
 			}
 		}
 		hub := debugger.NewHub(debugger.Config{
-			BaseDir: baseDir,
+			BaseDir:         baseDir,
+			CaseInsensitive: debugCaseInsensitive(runtime.GOOS),
 			EvalLimits: rt.RuntimeResources{
 				Cpu: c.debugEvalCPULimit,
 			},
 		})
-		hub.Attach("main", r)
+		mainID := hub.Attach("main", r)
+		reportUncaught = func(err error) { hub.ReportUncaughtError(mainID, err) }
 		dbgSrv := mobdebug.NewServer(hub)
-		dbgSrv.WrapStdout(r)
+		cleanupStdout := dbgSrv.WrapStdout(r)
+		defer cleanupStdout()
 		defer dbgSrv.Close()
 
 		if c.debugListen != "" {
@@ -212,6 +221,7 @@ func (c *luaCmd) run() (retcode int) {
 			if errors.Is(cerr, debugger.ErrDebugExit) {
 				return 0
 			}
+			reportUncaught(cerr)
 			return fatal("!!! %s", cerr.Error())
 		}
 	}
@@ -251,6 +261,7 @@ func (c *luaCmd) run() (retcode int) {
 			if !ok {
 				panic(r)
 			}
+			reportUncaught(quotaExceeded)
 			fmt.Fprintf(os.Stderr, "%s\n", quotaExceeded)
 			retcode = 2
 		}
@@ -265,9 +276,17 @@ func (c *luaCmd) run() (retcode int) {
 		if errors.Is(cerr, debugger.ErrDebugExit) {
 			return 0
 		}
+		reportUncaught(cerr)
 		return fatal("!!! %s", cerr.Error())
 	}
 	return 0
+}
+
+// debugCaseInsensitive reports whether debugger paths match case-insensitively
+// on goos. MobDebug lowercases paths where the file system is case-preserving
+// but case-insensitive (its iscasepreserving: Windows and macOS).
+func debugCaseInsensitive(goos string) bool {
+	return goos == "windows" || goos == "darwin"
 }
 
 func fatal(tpl string, args ...interface{}) int {

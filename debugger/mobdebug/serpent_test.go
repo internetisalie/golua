@@ -204,3 +204,118 @@ func TestParseParams(t *testing.T) {
 		t.Fatalf("expected no params parsed from string literal, got %v", none)
 	}
 }
+
+func TestSerpentHardening(t *testing.T) {
+	// Finding #11: Malicious/invalid numformat falls back to "%.17g".
+	for _, bad := range []string{"%s", "%100000f", "%d", "%999.999g", "foo%g"} {
+		opts := DefaultLineOptions()
+		opts.NumFormat = bad
+		if got := Line(rt.FloatValue(1.5), opts); got != "1.5" {
+			t.Fatalf("Line(1.5, numformat=%q) = %q, want 1.5", bad, got)
+		}
+		popts, _ := ParseParams(`EXEC return 1 -- {numformat="`+bad+`"}`, DefaultLineOptions())
+		if popts.NumFormat != "%.17g" {
+			t.Fatalf("ParseParams accepted invalid numformat %q -> %q", bad, popts.NumFormat)
+		}
+	}
+
+	// Finding #19: MaxLevel enforced on nested table keys and values under table keys,
+	// and emitted Lua remains valid and executable.
+	deepKey := rt.NewTable()
+	deepKeyInner := rt.NewTable()
+	deepKeyInner.Set(rt.StringValue("leaf"), rt.IntValue(99))
+	deepKey.Set(rt.StringValue("nested"), rt.TableValue(deepKeyInner))
+
+	deepVal := rt.NewTable()
+	deepValInner := rt.NewTable()
+	deepValInner.Set(rt.StringValue("secret"), rt.IntValue(77))
+	deepVal.Set(rt.StringValue("nested"), rt.TableValue(deepValInner))
+
+	root := rt.NewTable()
+	root.Set(rt.TableValue(deepKey), rt.TableValue(deepVal))
+
+	lvlOpts := DefaultDumpOptions()
+	lvlOpts.MaxLevel = 2
+	lvlOpts.Comment = 0
+	dumped := Dump(rt.TableValue(root), lvlOpts)
+	if strings.Contains(dumped, "leaf") || strings.Contains(dumped, "secret") {
+		t.Fatalf("MaxLevel=2 leaked nested table key/value contents: %s", dumped)
+	}
+	// Must still compile and execute cleanly as Lua!
+	evalRes := evalSerpentDump(t, dumped)
+	if evalRes.Type() != rt.TableType {
+		t.Fatalf("evaluated MaxLevel=2 table-key dump returned %v, want table", evalRes)
+	}
+
+	// Finding #19: MaxNum with SortKeys=false caps key scan early.
+	big := rt.NewTable()
+	for i := 0; i < 500; i++ {
+		big.Set(rt.StringValue("k"+string(rune('a'+(i%26)))+string(rune('0'+(i/26)))), rt.IntValue(int64(i)))
+	}
+	numOpts := DefaultLineOptions()
+	numOpts.SortKeys = false
+	numOpts.MaxNum = 3
+	numOpts.Comment = 0
+	gotBig := Line(rt.TableValue(big), numOpts)
+	if strings.Count(gotBig, "=") != 3 {
+		t.Fatalf("MaxNum=3 unsorted emitted %q (want exactly 3 entries)", gotBig)
+	}
+
+	// Low polish: extractTrailingParams handles escaped backslash before quote `\\"`.
+	pOpts, pSet := ParseParams(`EXEC return 1 -- {maxlevel=2, numformat="%.4g", tag="a\\"}`, DefaultLineOptions())
+	if !pSet["maxlevel"] || pOpts.MaxLevel != 2 || !pSet["numformat"] || pOpts.NumFormat != "%.4g" {
+		t.Fatalf("ParseParams with escaped backslash failed: opts=%+v set=%v", pOpts, pSet)
+	}
+
+	// Low polish: Lua 5.5 "global" keyword is quoted as ["global"].
+	gt := rt.NewTable()
+	gt.Set(rt.StringValue("global"), rt.IntValue(1))
+	gOpts := DefaultLineOptions()
+	gOpts.Comment = 0
+	if got := Line(rt.TableValue(gt), gOpts); got != `{["global"] = 1}` {
+		t.Fatalf("Line({global=1}) = %q, want {[\"global\"] = 1}", got)
+	}
+
+	// Low polish: NoHuge=true emits valid Lua expressions (math.huge, -math.huge, 0/0).
+	nhOpts := DefaultDumpOptions()
+	nhOpts.NoHuge = true
+	nhOpts.Comment = 0
+	for _, tc := range []struct {
+		name string
+		val  rt.Value
+		want string
+	}{
+		{"+inf", rt.FloatValue(math.Inf(1)), "math.huge"},
+		{"-inf", rt.FloatValue(math.Inf(-1)), "-math.huge"},
+		{"nan", rt.FloatValue(math.NaN()), "0/0"},
+	} {
+		out := Dump(tc.val, nhOpts)
+		if !strings.Contains(out, tc.want) {
+			t.Fatalf("NoHuge Dump(%s) = %q, want substring %q", tc.name, out, tc.want)
+		}
+		// Must compile cleanly (eval with math loaded).
+		r := rt.New(nil)
+		r.GlobalEnv().Set(rt.StringValue("math"), rt.TableValue(func() *rt.Table {
+			m := rt.NewTable()
+			m.Set(rt.StringValue("huge"), rt.FloatValue(math.Inf(1)))
+			return m
+		}()))
+		clos, err := r.CompileAndLoadLuaChunk("nohuge", []byte(out), rt.TableValue(r.GlobalEnv()))
+		if err != nil {
+			t.Fatalf("NoHuge Dump(%s) failed to compile %q: %v", tc.name, out, err)
+		}
+		term := rt.NewTerminationWith(nil, 1, false)
+		if err := rt.Call(r.MainThread(), rt.FunctionValue(clos), nil, term); err != nil {
+			t.Fatalf("NoHuge Dump(%s) failed to run %q: %v", tc.name, out, err)
+		}
+		res := term.Get(0)
+		if tc.name == "nan" {
+			if res.Type() != rt.FloatType || !math.IsNaN(res.AsFloat()) {
+				t.Fatalf("NoHuge NaN eval = %v", res)
+			}
+		} else if res != tc.val {
+			t.Fatalf("NoHuge %s eval = %v, want %v", tc.name, res, tc.val)
+		}
+	}
+}
+

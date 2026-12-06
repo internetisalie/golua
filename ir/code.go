@@ -80,6 +80,7 @@ type Code struct {
 	UpvalueDests    []Register
 	Registers       []RegData
 	UpNames         []string
+	ParamNames      []string
 	Locals          []LocalVar
 	Name            string
 	LineDefined     int32

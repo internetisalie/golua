@@ -24,7 +24,35 @@ const (
 
 	defaultInitialPauseWait = 500 * time.Millisecond
 	closeDrainTimeout       = 200 * time.Millisecond
+	maxCommandLineBytes     = 4 << 20 // 4 MiB max single wire command line
 )
+
+var errLineTooLong = errors.New("command line exceeds maximum length")
+
+func readBoundedLine(r *bufio.Reader, maxBytes int) (string, error) {
+	var buf []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(buf)+len(frag) > maxBytes {
+			return "", errLineTooLong
+		}
+		if err == nil {
+			if len(buf) == 0 {
+				return string(frag), nil
+			}
+			buf = append(buf, frag...)
+			return string(buf), nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			buf = append(buf, frag...)
+			continue
+		}
+		if len(frag) > 0 {
+			buf = append(buf, frag...)
+		}
+		return string(buf), err
+	}
+}
 
 var (
 	reCommand = regexp.MustCompile(`^([A-Z]+)(?:\s|$)`)
@@ -271,17 +299,34 @@ drained:
 
 func (s *Server) clearActiveSession(sess *session) {
 	s.mu.Lock()
+	var ws []*outputWriter
 	if s.active == sess {
 		s.active = nil
 		s.outputModes = make(map[string]OutputMode)
+		ws = make([]*outputWriter, len(s.writers))
+		copy(ws, s.writers)
 		s.notifyStateLocked()
 	}
 	s.mu.Unlock()
+	for _, w := range ws {
+		w.reset()
+	}
 }
 
 func (s *Server) registerOutputWriter(w *outputWriter) {
 	s.mu.Lock()
 	s.writers = append(s.writers, w)
+	s.mu.Unlock()
+}
+
+func (s *Server) unregisterOutputWriter(w *outputWriter) {
+	s.mu.Lock()
+	for i, existing := range s.writers {
+		if existing == w {
+			s.writers = append(s.writers[:i], s.writers[i+1:]...)
+			break
+		}
+	}
 	s.mu.Unlock()
 }
 
@@ -483,12 +528,25 @@ func (sess *session) handleEvent(ev debugger.PauseInfo) {
 		sess.bumpPauseSeq()
 	case debugger.StopError:
 		sess.srv.flushOutputs(sess)
-		msg := "Unknown error"
-		if ev.Error != nil {
-			msg = ev.Error.Error()
-		}
+		msg := errorMessage(ev.Error)
 		_ = sess.writeString(fmt.Sprintf("401 Error in Execution %d\n%s", len(msg), msg))
 	}
+}
+
+// errorMessage renders an uncaught error the way MobDebug's controller()
+// reports it: tostring(err) of the Lua error value, without the "error: "
+// prefix that *rt.Error.Error() adds. When the runtime's message handler has
+// appended a traceback to the value (as the golua CLI does), it is kept, like
+// MobDebug's err .. "\n" .. traceback.
+func errorMessage(err error) string {
+	if err == nil {
+		return "Unknown error"
+	}
+	v := rt.ErrorValue(err)
+	if s, ok := v.ToString(); ok {
+		return s
+	}
+	return debugger.SafeValueDisplay(v)
 }
 
 func (sess *session) waitBrieflyForPause() {
@@ -533,8 +591,12 @@ func (sess *session) readLoop() {
 
 	reader := bufio.NewReader(sess.conn)
 	for {
-		rawLine, err := reader.ReadString('\n')
+		rawLine, err := readBoundedLine(reader, maxCommandLineBytes)
 		if err != nil {
+			if errors.Is(err, errLineTooLong) {
+				_ = sess.writeString("400 Bad Request\n")
+				return
+			}
 			if err == io.EOF && len(rawLine) > 0 {
 				// Process final line without trailing newline if any.
 			} else {
@@ -678,7 +740,7 @@ func (sess *session) handleSetB(line string, silent bool) bool {
 	if m == nil {
 		return reply("400 Bad Request\n")
 	}
-	ln, err := strconv.Atoi(m[2])
+	ln, err := strconv.ParseInt(m[2], 10, 32)
 	if err != nil || ln <= 0 {
 		return reply("400 Bad Request\n")
 	}
@@ -700,7 +762,7 @@ func (sess *session) handleDelB(line string, silent bool) bool {
 	if m == nil {
 		return reply("400 Bad Request\n")
 	}
-	ln, err := strconv.Atoi(m[2])
+	ln, err := strconv.ParseInt(m[2], 10, 32)
 	if err != nil || ln < 0 {
 		return reply("400 Bad Request\n")
 	}

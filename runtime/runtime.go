@@ -34,8 +34,9 @@ type Runtime struct {
 	debugInfo      bool   // when true, compile chunks with debug-friendly IR and full local lifetimes
 
 	// Runtime-wide debugger seam (zero dependency on debugger packages).
-	debugger  atomic.Pointer[debuggerHolder]
-	debugMask atomic.Uint32
+	debugger        atomic.Pointer[debuggerHolder]
+	debugMask       atomic.Uint32
+	inDebuggerDepth atomic.Int32
 
 	// The errors being reported to the Debugger by threads in a
 	// DebugEventError callback (see Thread.CurrentError).  They are kept

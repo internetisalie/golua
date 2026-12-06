@@ -170,6 +170,11 @@ func (w *bwriter) writeCode(c *Code) {
 		}
 		w.write(lv.Reg, lv.StartPC, lv.EndPC, flags)
 	}
+	w.consumeBudget(8)
+	w.write(int64(len(paramNames)))
+	for _, n := range paramNames {
+		w.writeString(n)
+	}
 }
 
 func (w *bwriter) write(xs ...interface{}) {
@@ -242,10 +247,10 @@ func (r *breader) readConst() (v Value) {
 	case CodeType:
 		x := new(Code)
 		r.readCode(x)
-		r.consumeBudget(uint64(unsafe.Sizeof(lookupHint{})) * uint64(len(x.code)))
-		x.slotCache = make([]lookupHint, len(x.code))
-		x.regClass, x.regSize = poolClass(int(x.RegCount))
 		if r.err == nil {
+			r.consumeBudget(uint64(unsafe.Sizeof(lookupHint{})) * uint64(len(x.code)))
+			x.slotCache = make([]lookupHint, len(x.code))
+			x.regClass, x.regSize = poolClass32(int(x.RegCount))
 			r.err = x.verify()
 		}
 		v = CodeValue(x)
@@ -267,62 +272,137 @@ func (r *breader) readConst() (v Value) {
 	return v
 }
 
-func (r *breader) readCode(c *Code) {
+const maxChunkedInitCap = 1024
+
+func (r *breader) readSliceLen(elemSize uint64) (int, bool) {
 	var sz int64
-	r.read(
-		0+0+8,
-		&c.source,
-		&c.name,
-		&sz,
-	)
-	c.code = make([]code.Opcode, sz)
-	r.read(
-		4*uint64(sz)+8,
-		c.code,
-		&sz,
-	)
-	c.lines = make([]int32, sz)
-	r.read(
-		4*uint64(sz)+8,
-		c.lines,
-		&sz,
-	)
-	c.consts = make([]Value, sz)
-	for i := range c.consts {
-		c.consts[i] = r.readConst()
-	}
-	r.read(
-		2+2+8,
-		&c.UpvalueCount,
-		&c.RegCount,
-		&sz,
-	)
-	c.UpNames = make([]string, sz)
-	for i := range c.UpNames {
-		c.UpNames[i] = r.readString()
-	}
 	r.read(8, &sz)
-	c.entryLoads = make([]code.EntryLoad, sz)
-	for i := range c.entryLoads {
-		r.read(3, &c.entryLoads[i].Up, &c.entryLoads[i].Reg, &c.entryLoads[i].Box)
+	if r.err != nil {
+		return 0, false
+	}
+	if sz < 0 || sz > int64(^uint(0)>>1) || (elemSize > 0 && uint64(sz) > (^uint64(0))/elemSize) {
+		r.err = errors.New("invalid slice length")
+		return 0, false
+	}
+	if sz > 0 && elemSize > 0 {
+		r.consumeBudget(elemSize * uint64(sz))
+	}
+	return int(sz), true
+}
+
+func readChunkedSlice[T any](r *breader, n int) []T {
+	if n == 0 || r.err != nil {
+		return nil
+	}
+	out := make([]T, 0, min(n, maxChunkedInitCap))
+	var tmp [maxChunkedInitCap]T
+	for rem := n; rem > 0; {
+		k := min(rem, maxChunkedInitCap)
+		if err := binary.Read(r.r, binary.LittleEndian, tmp[:k]); err != nil {
+			r.err = err
+			return nil
+		}
+		out = append(out, tmp[:k]...)
+		rem -= k
+	}
+	return out
+}
+
+func (r *breader) readCode(c *Code) {
+	r.read(0, &c.source, &c.name)
+	n, ok := r.readSliceLen(4)
+	if !ok {
+		return
+	}
+	c.code = readChunkedSlice[code.Opcode](r, n)
+	if r.err != nil {
+		return
+	}
+	n, ok = r.readSliceLen(4)
+	if !ok {
+		return
+	}
+	c.lines = readChunkedSlice[int32](r, n)
+	if r.err != nil {
+		return
+	}
+	n, ok = r.readSliceLen(0)
+	if !ok {
+		return
+	}
+	if n > 0 {
+		c.consts = make([]Value, 0, min(n, maxChunkedInitCap))
+		for i := 0; i < n && r.err == nil; i++ {
+			c.consts = append(c.consts, r.readConst())
+		}
+	}
+	if r.err != nil {
+		return
+	}
+	r.read(2+2, &c.UpvalueCount, &c.RegCount)
+	n, ok = r.readSliceLen(0)
+	if !ok {
+		return
+	}
+	if n > 0 {
+		c.UpNames = make([]string, 0, min(n, maxChunkedInitCap))
+		for i := 0; i < n && r.err == nil; i++ {
+			c.UpNames = append(c.UpNames, r.readString())
+		}
+	}
+	if r.err != nil {
+		return
+	}
+	n, ok = r.readSliceLen(3)
+	if !ok {
+		return
+	}
+	if n > 0 {
+		c.entryLoads = make([]code.EntryLoad, 0, min(n, maxChunkedInitCap))
+		for i := 0; i < n && r.err == nil; i++ {
+			var l code.EntryLoad
+			r.read(0, &l.Up, &l.Reg, &l.Box)
+			c.entryLoads = append(c.entryLoads, l)
+		}
+	}
+	if r.err != nil {
+		return
 	}
 	if r.format >= 17 {
 		r.read(4+4+1+1+1, &c.LineDefined, &c.LastLineDefined, &c.IsMain, &c.ParamCount, &c.IsVararg)
-		r.read(8, &sz)
+		n, ok = r.readSliceLen(10)
+		if !ok {
+			return
+		}
+		var dbg codeDebug
+		if n > 0 {
+			dbg.locals = make([]code.LocalVar, 0, min(n, maxChunkedInitCap))
+			for i := 0; i < n && r.err == nil; i++ {
+				var lv code.LocalVar
+				lv.Name = r.readString()
+				var flags uint8
+				r.read(0, &lv.Reg, &lv.StartPC, &lv.EndPC, &flags)
+				lv.IsBox = flags&localFlagBox != 0
+				lv.ReadOnly = flags&localFlagReadOnly != 0
+				dbg.locals = append(dbg.locals, lv)
+			}
+		}
 		if r.err != nil {
 			return
 		}
-		if sz < 0 || uint64(sz) > (^uint64(0))/10 {
-			r.err = errors.New("invalid local count")
+		n, ok = r.readSliceLen(0)
+		if !ok {
 			return
 		}
-		if sz > 0 {
-			r.consumeBudget(10 * uint64(sz))
-			c.Locals = make([]code.LocalVar, sz)
-			for i := range c.Locals {
-				c.Locals[i].Name = r.readString()
-				r.read(0, &c.Locals[i].Reg, &c.Locals[i].StartPC, &c.Locals[i].EndPC, &c.Locals[i].IsBox)
+		if n > 0 {
+			dbg.paramNames = make([]string, 0, min(n, maxChunkedInitCap))
+			for i := 0; i < n && r.err == nil; i++ {
+				dbg.paramNames = append(dbg.paramNames, r.readString())
 			}
+		}
+		if dbg.locals != nil || dbg.paramNames != nil {
+			r.consumeBudget(uint64(unsafe.Sizeof(dbg)))
+			c.debug = &dbg
 		}
 	}
 }
@@ -354,13 +434,36 @@ func (r *breader) readString() (s string) {
 	if r.err != nil {
 		return
 	}
-	r.consumeBudget(uint64(sl))
-	b := make([]byte, sl)
-	_, r.err = r.r.Read(b)
-	if r.err == nil {
-		s = string(b)
+	if sl < 0 || sl > int64(^uint(0)>>1) {
+		r.err = errors.New("invalid string length")
+		return
 	}
-	return
+	r.consumeBudget(uint64(sl))
+	if sl == 0 {
+		return ""
+	}
+	const chunk = 4096
+	n := int(sl)
+	if n <= chunk {
+		b := make([]byte, n)
+		_, r.err = io.ReadFull(r.r, b)
+		if r.err == nil {
+			s = string(b)
+		}
+		return
+	}
+	buf := make([]byte, 0, chunk)
+	var tmp [chunk]byte
+	for rem := n; rem > 0; {
+		k := min(rem, chunk)
+		if _, err := io.ReadFull(r.r, tmp[:k]); err != nil {
+			r.err = err
+			return ""
+		}
+		buf = append(buf, tmp[:k]...)
+		rem -= k
+	}
+	return string(buf)
 }
 
 func (r *breader) consumeBudget(amount uint64) {

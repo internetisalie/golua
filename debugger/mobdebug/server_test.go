@@ -100,7 +100,7 @@ func parseSerpentLua(t *testing.T, code string) rt.Value {
 }
 
 func newTestRuntime() (*rt.Runtime, func()) {
-	r := rt.New(nil)
+	r := rt.New(nil, rt.WithDebugInfo())
 	cleanup := lib.LoadAll(r)
 	return r, cleanup
 }
@@ -658,23 +658,31 @@ func TestServerUnhandledErrorAndBadCommands(t *testing.T) {
 		t.Fatal("expected error body for bad SETW")
 	}
 
-	clos, err := r.CompileAndLoadLuaChunk("@boom.lua", []byte("local a = 1\nerror('kaboom!')\n"), rt.TableValue(r.GlobalEnv()))
+	src := "local a = 1\n" +
+		"pcall(function() table.sort({3, 2, 1}, function() error('sortcmp') end) end)\n" +
+		"coroutine.resume(coroutine.create(function() error('incoro') end))\n" +
+		"error('kaboom!')\n"
+	clos, err := r.CompileAndLoadLuaChunk("@boom.lua", []byte(src), rt.TableValue(r.GlobalEnv()))
 	if err != nil {
 		t.Fatalf("compile: %v", err)
 	}
 	vmDone := make(chan error, 1)
 	go func() {
 		err := rt.Call(r.MainThread(), rt.FunctionValue(clos), nil, rt.NewTerminationWith(nil, 0, false))
-		// Immediately close server right after error (mimicking CLI defer srv.Close()).
+		// Report the uncaught error and immediately close the server (mimicking the CLI).
+		hub.ReportUncaughtError(0, err)
 		_ = srv.Close()
 		vmDone <- err
 	}()
 
 	client.send("RUN")
 	client.expectOK()
+	// Caught errors (pcall across table.sort, coroutine.resume) must not
+	// produce a 401: the first and only 401 is the one that ends the program,
+	// carrying the plain Lua error message.
 	errBody := client.readLengthPrefixed("401 Error in Execution ")
-	if !strings.Contains(errBody, "kaboom!") {
-		t.Fatalf("401 Error in Execution body = %q, want substring kaboom!", errBody)
+	if errBody != "boom.lua:4: kaboom!" {
+		t.Fatalf("401 Error in Execution body = %q, want %q", errBody, "boom.lua:4: kaboom!")
 	}
 
 	if err := <-vmDone; err == nil {

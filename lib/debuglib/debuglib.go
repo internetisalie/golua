@@ -135,7 +135,7 @@ func getinfo(t *rt.Thread, c *rt.GoCont) (rt.Cont, error) {
 			t.SetEnv(res, "nparams", rt.IntValue(int64(info.NumParams)))
 			t.SetEnv(res, "isvararg", rt.BoolValue(info.IsVararg))
 		case 'f':
-			switch cc := cont.(type) {
+			switch cc := rt.UnwrapCont(cont).(type) {
 			case *rt.LuaCont:
 				t.SetEnv(res, "func", rt.FunctionValue(cc.Closure))
 			case *rt.GoCont:
@@ -166,7 +166,7 @@ func findStackCont(thread *rt.Thread, level int64) (rt.Cont, bool) {
 	if cont == nil || cont.DebugInfo() == nil {
 		return nil, false
 	}
-	return cont, true
+	return rt.UnwrapCont(cont), true
 }
 
 func getlocal(t *rt.Thread, c *rt.GoCont) (rt.Cont, error) {
@@ -192,6 +192,10 @@ func getlocal(t *rt.Thread, c *rt.GoCont) (rt.Cont, error) {
 	if fArg.Type() == rt.FunctionType {
 		if clos, ok := fArg.TryClosure(); ok && clos.Code != nil {
 			if idx >= 1 && idx <= int64(clos.Code.ParamCount) {
+				if int(idx) <= len(clos.Code.ParamNames()) {
+					t.Push1(next, rt.StringValue(clos.Code.ParamNames()[idx-1]))
+					return next, nil
+				}
 				cur := int64(0)
 				for _, lv := range clos.Code.Locals() {
 					if lv.Name == "..." {

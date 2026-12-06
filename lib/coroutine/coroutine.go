@@ -78,6 +78,9 @@ func resume(t *rt.Thread, c *rt.GoCont) (rt.Cont, error) {
 		return nil, err
 	}
 	res, err := co.Resume(t, c.Etc())
+	if rt.IsUncatchableError(err) {
+		return nil, err
+	}
 	next := c.Next()
 	if err == nil {
 		t.Push1(next, rt.BoolValue(true))

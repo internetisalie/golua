@@ -41,6 +41,11 @@ type runtimeContextManager struct {
 	trackCpu         bool
 	trackMem         bool
 	trackTime        bool
+	suspendDepth     int
+	suspendedAt      time.Time
+	savedCpu         bool
+	savedMem         bool
+	savedTime        bool
 	stopLevel        StopLevel
 	startTime        uint64
 	nextCpuThreshold uint64
@@ -146,6 +151,7 @@ func (m *runtimeContextManager) PushContext(ctx RuntimeContextDef) {
 	m.trackTime = m.hardLimits.Millis > 0 || m.softLimits.Millis > 0
 	m.trackCpu = m.hardLimits.Cpu > 0 || m.softLimits.Cpu > 0 || m.trackTime
 	m.trackMem = m.hardLimits.Memory > 0 || m.softLimits.Memory > 0
+	m.suspendDepth = 0
 	m.workDir = resolveWorkDir(m.workDir, ctx.WorkDir)
 	m.status = StatusLive
 	m.messageHandler = ctx.MessageHandler
@@ -193,33 +199,47 @@ func (m *runtimeContextManager) PopContext() RuntimeContext {
 
 // SuspendAccounting pauses CPU, memory, and wall-clock time accounting on the
 // active runtime context until the returned resume function is called.
-// Elapsed wall-clock time while suspended is added to startTime across the
+// Nested calls are reference-counted: tracking flags and wall-clock startTime
+// adjustments are applied once when the outermost suspension ends.
+// Elapsed monotonic time while suspended is added to startTime across the
 // active context chain so paused time never trips time limits.
 func (m *runtimeContextManager) SuspendAccounting() func() {
-	pausedAt := now()
-	if m.trackTime && m.startTime > 0 && pausedAt >= m.startTime {
-		m.usedResources.Millis = pausedAt - m.startTime
+	if m.suspendDepth == 0 {
+		m.suspendedAt = time.Now()
+		if m.trackTime && m.startTime > 0 {
+			if n := now(); n >= m.startTime {
+				m.usedResources.Millis = n - m.startTime
+			}
+		}
+		m.savedCpu = m.trackCpu
+		m.savedMem = m.trackMem
+		m.savedTime = m.trackTime
+		m.trackCpu = false
+		m.trackMem = false
+		m.trackTime = false
 	}
-	savedCpu := m.trackCpu
-	savedMem := m.trackMem
-	savedTime := m.trackTime
-	m.trackCpu = false
-	m.trackMem = false
-	m.trackTime = false
+	m.suspendDepth++
 	var once sync.Once
 	return func() {
 		once.Do(func() {
-			elapsed := now() - pausedAt
-			if elapsed > 0 {
+			if m.suspendDepth <= 0 {
+				return
+			}
+			m.suspendDepth--
+			if m.suspendDepth > 0 {
+				return
+			}
+			if elapsedMs := time.Since(m.suspendedAt).Milliseconds(); elapsedMs > 0 {
+				elapsed := uint64(elapsedMs)
 				for ctx := m; ctx != nil; ctx = ctx.parent {
 					if ctx.startTime > 0 {
 						ctx.startTime += elapsed
 					}
 				}
 			}
-			m.trackCpu = savedCpu
-			m.trackMem = savedMem
-			m.trackTime = savedTime
+			m.trackCpu = m.savedCpu
+			m.trackMem = m.savedMem
+			m.trackTime = m.savedTime
 		})
 	}
 }
@@ -261,6 +281,7 @@ func (m *runtimeContextManager) PushIsolatedEvalContext(limits RuntimeResources)
 	m.trackTime = limits.Millis > 0
 	m.trackCpu = limits.Cpu > 0 || m.trackTime
 	m.trackMem = limits.Memory > 0
+	m.suspendDepth = 0
 	m.stopLevel = 0
 	m.status = StatusLive
 	m.weakRefPool = NewWeakPool()
@@ -384,7 +405,9 @@ func (m *runtimeContextManager) UnusedMem() uint64 {
 }
 
 func (m *runtimeContextManager) updateTimeUsed() {
-	m.usedResources.Millis = now() - m.startTime
+	if n := now(); n >= m.startTime {
+		m.usedResources.Millis = n - m.startTime
+	}
 	if atLimit(m.usedResources.Millis, m.hardLimits.Millis) {
 		m.TerminateContext("time limit of %d exceeded", m.hardLimits.Millis)
 	}

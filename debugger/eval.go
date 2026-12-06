@@ -2,6 +2,7 @@ package debugger
 
 import (
 	"io"
+	"sync"
 
 	"github.com/arnodel/golua/code"
 	rt "github.com/arnodel/golua/runtime"
@@ -15,28 +16,39 @@ type watchEntry struct {
 	unit *code.Unit
 }
 
+var (
+	watchCompilerMu sync.Mutex
+	watchCompiler   *rt.Runtime
+)
+
 // compileWatch syntax-checks and compiles a watch expression once into an
 // immutable *code.Unit that can be safely loaded into any attached VM.
 func compileWatch(expr string) (*code.Unit, error) {
-	compiler := rt.New(io.Discard)
-	unit, _, err := compiler.CompileLuaChunk("=watch", []byte("return ("+expr+")"))
+	watchCompilerMu.Lock()
+	defer watchCompilerMu.Unlock()
+	if watchCompiler == nil {
+		watchCompiler = rt.New(io.Discard)
+	}
+	unit, _, err := watchCompiler.CompileLuaChunk("=watch", []byte("return ("+expr+")"))
 	if err != nil {
 		return nil, err
 	}
 	return unit, nil
 }
 
-// findFrameEnv returns the _ENV upvalue of clos if present, else r.GlobalEnv().
-func findFrameEnv(r *rt.Runtime, clos *rt.Closure) rt.Value {
+// findFrameEnv returns the _ENV local or upvalue of the frame if present
+// (preserving an explicit nil _ENV), else r.GlobalEnv().
+func findFrameEnv(r *rt.Runtime, lc *rt.LuaCont, clos *rt.Closure) rt.Value {
+	if lc != nil {
+		if val, found := lookupFrameLocal(lc, "_ENV"); found {
+			return val
+		}
+	}
 	if clos != nil && clos.Code != nil {
 		n := int(clos.Code.UpvalueCount)
 		for i := 0; i < n && i < len(clos.Code.UpNames); i++ {
 			if clos.Code.UpNames[i] == "_ENV" {
-				v := clos.GetUpvalue(i)
-				if !v.IsNil() {
-					return v
-				}
-				break
+				return clos.GetUpvalue(i)
 			}
 		}
 	}
@@ -73,12 +85,12 @@ func buildFrameEnv(r *rt.Runtime, pausedThread *rt.Thread, targetCont rt.Cont, c
 			return custom
 		}
 	}
-	lc, _ := targetCont.(*rt.LuaCont)
+	lc, _ := rt.UnwrapCont(targetCont).(*rt.LuaCont)
 	var clos *rt.Closure
 	if lc != nil {
 		clos = lc.Closure
 	}
-	fallbackEnv := findFrameEnv(r, clos)
+	fallbackEnv := findFrameEnv(r, lc, clos)
 
 	indexFn := rt.NewGoFunction(func(et *rt.Thread, c *rt.GoCont) (rt.Cont, error) {
 		keyVal := c.Arg(1)
@@ -150,19 +162,21 @@ func evalChunkOnVM(
 	limits rt.RuntimeResources,
 	cfgEnv func(*rt.Thread, rt.Cont) *rt.Table,
 ) ([]rt.Value, error) {
-	var targetCont rt.Cont
-	if lc := findLuaFrame(pausedCont, frameLevel); lc != nil {
-		targetCont = lc
-	} else {
-		targetCont = pausedCont
+	frame, err := findStackFrame(pausedCont, frameLevel)
+	if err != nil {
+		return nil, err
 	}
+	targetCont := rt.UnwrapCont(frame)
 
-	evalThread := rt.NewThread(r)
+	leave := r.EnterDebugger()
+	defer leave()
+
+	evalThread := rt.NewEvalThread(r)
 	evalThread.SetInDebugger(true)
 	defer evalThread.SetInDebugger(false)
 
 	var results []rt.Value
-	err := evalThread.CallIsolatedEvalContext(limits, func() error {
+	err = evalThread.CallIsolatedEvalContext(limits, func() error {
 		env := buildFrameEnv(r, pausedThread, targetCont, cfgEnv)
 		clos, err := r.CompileAndLoadLuaChunk("=eval", []byte(chunk), rt.TableValue(env))
 		if err != nil {
@@ -204,14 +218,18 @@ func evalWatchesOnVM(
 	resume := r.SuspendAccounting()
 	defer resume()
 
-	evalThread := rt.NewThread(r)
+	leave := r.EnterDebugger()
+	defer leave()
+
+	evalThread := rt.NewEvalThread(r)
 	evalThread.SetInDebugger(true)
 	defer evalThread.SetInDebugger(false)
 
-	env := buildFrameEnv(r, pausedThread, cont, cfgEnv)
+	unwrapped := rt.UnwrapCont(cont)
+	env := buildFrameEnv(r, pausedThread, unwrapped, cfgEnv)
 	envVal := rt.TableValue(env)
 	var evalArgs []rt.Value
-	if lc, ok := cont.(*rt.LuaCont); ok {
+	if lc, ok := unwrapped.(*rt.LuaCont); ok {
 		evalArgs = lc.Varargs()
 	}
 

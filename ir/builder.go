@@ -30,6 +30,7 @@ type CodeBuilder struct {
 	upvalues        []Register
 	upvalueDests    []Register
 	upnames         []string
+	paramNames      []string
 	locals          []LocalVar
 	code            []Instruction
 	lines           []int
@@ -346,6 +347,11 @@ func (c *CodeBuilder) SetFuncMeta(lineDefined, lastLineDefined int32, isMain boo
 	c.isVararg = isVararg
 }
 
+// SetParamNames records the names of the function's fixed parameters in declaration order.
+func (c *CodeBuilder) SetParamNames(names []string) {
+	c.paramNames = names
+}
+
 func (c *CodeBuilder) getCode() *Code {
 	endInstr := len(c.code)
 	for i := range c.locals {
@@ -360,6 +366,7 @@ func (c *CodeBuilder) getCode() *Code {
 		Registers:       c.registers,
 		UpvalueDests:    c.upvalueDests,
 		UpNames:         c.upnames,
+		ParamNames:      c.paramNames,
 		Locals:          c.locals,
 		Name:            c.chunkName,
 		LineDefined:     c.lineDefined,

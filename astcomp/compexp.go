@@ -425,24 +425,30 @@ func (c *compiler) compileExpList(exps []ast.ExpNode, dstRegs []ir.Register) {
 
 func (c *compiler) compileFunctionBody(f ast.Function) {
 	recvRegs := make([]ir.Register, len(f.Params))
+	var paramNames []string
+	if len(f.Params) > 0 {
+		paramNames = make([]string, len(f.Params))
+	}
 	callerReg := c.GetFreeRegister()
 	c.DeclareLocal(callerRegName, callerReg)
 	for i, p := range f.Params {
 		reg := c.GetFreeRegister()
 		c.DeclareLocal(ir.Name(p.Val), reg)
 		recvRegs[i] = reg
+		paramNames[i] = p.Val
 	}
+	c.SetParamNames(paramNames)
 	if !f.HasDots {
-		c.emitInstr(f, ir.Receive{Dst: recvRegs})
+		c.EmitNoLine(ir.Receive{Dst: recvRegs})
 	} else {
 		etcReg := c.GetFreeRegister()
 		c.DeclareLocal(ellipsisRegName, etcReg)
-		c.emitInstr(f, ir.ReceiveEtc{Dst: recvRegs, Etc: etcReg})
+		c.EmitNoLine(ir.ReceiveEtc{Dst: recvRegs, Etc: etcReg})
 
 		if f.VarargName != nil {
 			// Create a table whose array part references the vararg data
 			tableReg := c.GetFreeRegister()
-			c.emitInstr(f, ir.MkVarargTable{Dst: tableReg, Etc: etcReg})
+			c.EmitNoLine(ir.MkVarargTable{Dst: tableReg, Etc: etcReg})
 			c.DeclareLocal(ir.Name(f.VarargName.Val), tableReg)
 			c.MarkConstantReg(tableReg)
 		}

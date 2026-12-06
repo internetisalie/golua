@@ -25,8 +25,9 @@ type Hub struct {
 	baseDir    string
 	baseDirGen atomic.Uint64
 
-	// breakpoints maps 1-based line -> set of normalized file match keys.
-	breakpoints map[int32]map[string]struct{}
+	// breakpoints maps 1-based line -> normalized file match key -> raw file spec
+	// (preserved so SetBaseDir can re-normalize existing breakpoints).
+	breakpoints map[int32]map[string]string
 	bpCount     int
 
 	// watches holds compiled watches sorted by ascending 1-based ID.
@@ -39,6 +40,20 @@ type Hub struct {
 	pausedCount    int
 	lastFile       string
 
+	// Controller-visible stops. A controller (MobDebug in particular) expects
+	// exactly one pause notification per stop and then a resume command, so
+	// at most one stop is "visible" at a time: stopVisible is set when a
+	// pause is announced on Events (or is a silent entry pause the
+	// controller learns of through LOAD/STACK), and cleared by the next
+	// resume command. A non-secondary pause that lands while a stop is
+	// visible does not emit; its target stays paused and its id is queued in
+	// pendingStops. When the controller resumes, the first still-paused
+	// queued target becomes the active target and its stop is announced
+	// (an entry pause is announced as a suspend, since the controller has
+	// not seen that target stop). Secondary PauseAll freezes never emit.
+	stopVisible  bool
+	pendingStops []TargetID
+
 	events  chan PauseInfo
 	stateCh chan struct{}
 }
@@ -49,7 +64,7 @@ func NewHub(cfg Config) *Hub {
 		cfg:         cfg,
 		targets:     make(map[TargetID]*target),
 		baseDir:     NormalizeBaseDir(cfg.BaseDir),
-		breakpoints: make(map[int32]map[string]struct{}),
+		breakpoints: make(map[int32]map[string]string),
 		events:      make(chan PauseInfo, 64),
 		stateCh:     make(chan struct{}),
 	}
@@ -85,6 +100,15 @@ func (h *Hub) emitEvent(info PauseInfo) {
 func (h *Hub) notifyStateLocked() {
 	close(h.stateCh)
 	h.stateCh = make(chan struct{})
+}
+
+func (h *Hub) hasUnresumingPausedLocked() bool {
+	for _, tgt := range h.targets {
+		if tgt.status == StatusPaused && !tgt.resuming {
+			return true
+		}
+	}
+	return false
 }
 
 // Attach registers a *rt.Runtime VM with the Hub and installs a runtime.Debugger hook.
@@ -142,6 +166,8 @@ func (h *Hub) Detach(id TargetID) {
 		h.mu.Unlock()
 		return
 	}
+	// A paused active target is the controller-visible stop.
+	wasVisible := h.stopVisible && h.activeTarget == id && tgt.status == StatusPaused && !tgt.resuming
 	delete(h.targets, id)
 	for i, tid := range h.targetOrder {
 		if tid == id {
@@ -157,14 +183,31 @@ func (h *Hub) Detach(id TargetID) {
 		}
 	}
 	tgt.detached = true
+	h.removePendingLocked(id)
 	if tgt.status == StatusPaused && !tgt.resuming {
 		tgt.resuming = true
 		tgt.resumeCh <- resumeCmd{}
 	}
+	callOnResume := false
+	if h.inPausedState && !h.hasUnresumingPausedLocked() {
+		h.inPausedState = false
+		callOnResume = true
+	}
+	if wasVisible {
+		h.stopVisible = false
+	}
+	promoted, promote := h.promotePendingLocked()
+	onResume := h.cfg.OnResume
 	h.notifyStateLocked()
 	h.mu.Unlock()
 
 	tgt.rt.SetDebugger(nil, 0)
+	if callOnResume && onResume != nil {
+		onResume()
+	}
+	if promote {
+		h.emitEvent(promoted)
+	}
 }
 
 // BeginSession activates a debug controller session. When armInitialPause is
@@ -175,6 +218,9 @@ func (h *Hub) BeginSession(armInitialPause bool) {
 	h.mu.Lock()
 	wasAttached := h.clientAttached
 	h.clientAttached = true
+	for _, tgt := range h.targets {
+		tgt.exitRequested = false
+	}
 	if armInitialPause {
 		h.armNewTargets = true
 		for _, tgt := range h.targets {
@@ -201,10 +247,12 @@ func (h *Hub) Done() {
 	wasAttached := h.clientAttached
 	h.clientAttached = false
 	h.armNewTargets = false
-	h.breakpoints = make(map[int32]map[string]struct{})
+	h.breakpoints = make(map[int32]map[string]string)
 	h.bpCount = 0
 	h.watches = nil
 	h.nextWatchID = 0
+	h.stopVisible = false
+	h.pendingStops = nil
 
 	callOnResume := false
 	if h.inPausedState {
@@ -240,6 +288,32 @@ func (h *Hub) Done() {
 	}
 }
 
+// ReportUncaughtError tells the attached controller that target id (0 =
+// active) ended because err escaped its main chunk. Embedders call it from the
+// path that runs the program, after the top-level call returned err; the
+// MobDebug front end turns it into "401 Error in Execution". Nothing is sent
+// when no controller is attached, err is nil, or err is ErrDebugExit.
+//
+// This is deliberately not driven by the runtime's error hook: that hook fires
+// for errors that an outer pcall across a Go boundary or a coroutine.resume
+// still catches, and MobDebug only reports errors that end the debuggee.
+func (h *Hub) ReportUncaughtError(id TargetID, err error) {
+	if err == nil || errors.Is(err, ErrDebugExit) {
+		return
+	}
+	h.mu.Lock()
+	attached := h.clientAttached
+	info := PauseInfo{Reason: StopError, Error: err}
+	if tgt := h.resolveTargetLocked(id); tgt != nil {
+		info.TargetID = tgt.id
+		info.TargetName = tgt.name
+	}
+	h.mu.Unlock()
+	if attached {
+		h.emitEvent(info)
+	}
+}
+
 // Exit terminates execution on all attached VMs by returning ErrDebugExit from
 // their active or next Debugger.OnEvent call.
 func (h *Hub) Exit() {
@@ -247,10 +321,12 @@ func (h *Hub) Exit() {
 	wasAttached := h.clientAttached
 	h.clientAttached = false
 	h.armNewTargets = false
-	h.breakpoints = make(map[int32]map[string]struct{})
+	h.breakpoints = make(map[int32]map[string]string)
 	h.bpCount = 0
 	h.watches = nil
 	h.nextWatchID = 0
+	h.stopVisible = false
+	h.pendingStops = nil
 
 	callOnResume := false
 	if h.inPausedState {
@@ -284,15 +360,37 @@ func (h *Hub) Exit() {
 }
 
 // SetBaseDir updates the Hub's normalized BASEDIR, invalidates cached paths,
-// and re-normalizes paused file locations for any currently paused targets.
+// re-normalizes existing breakpoints, and updates paused file locations for
+// any currently paused targets.
 func (h *Hub) SetBaseDir(dir string) {
 	h.mu.Lock()
 	h.baseDir = NormalizeBaseDir(dir)
 	h.baseDirGen.Add(1)
+	if h.bpCount > 0 {
+		rebuilt := make(map[int32]map[string]string, len(h.breakpoints))
+		count := 0
+		for line, files := range h.breakpoints {
+			newFiles := make(map[string]string, len(files))
+			for _, raw := range files {
+				_, key := NormalizePath(raw, h.baseDir, h.cfg.CaseInsensitive)
+				if key != "" {
+					if _, exists := newFiles[key]; !exists {
+						newFiles[key] = raw
+						count++
+					}
+				}
+			}
+			if len(newFiles) > 0 {
+				rebuilt[line] = newFiles
+			}
+		}
+		h.breakpoints = rebuilt
+		h.bpCount = count
+	}
 	for _, tgt := range h.targets {
 		if tgt.status == StatusPaused && !tgt.resuming && tgt.pausedCont != nil {
 			var raw string
-			if lc, ok := tgt.pausedCont.(*rt.LuaCont); ok && lc.Closure != nil && lc.Closure.Code != nil {
+			if lc, ok := rt.UnwrapCont(tgt.pausedCont).(*rt.LuaCont); ok && lc.Closure != nil && lc.Closure.Code != nil {
 				raw = lc.Closure.Code.Source()
 			} else if info := tgt.pausedCont.DebugInfo(); info != nil {
 				raw = info.Source
@@ -341,11 +439,11 @@ func (h *Hub) SetBreakpoint(file string, line int32) error {
 	h.lastFile = display
 	files := h.breakpoints[line]
 	if files == nil {
-		files = make(map[string]struct{})
+		files = make(map[string]string)
 		h.breakpoints[line] = files
 	}
 	if _, exists := files[key]; !exists {
-		files[key] = struct{}{}
+		files[key] = file
 		h.bpCount++
 	}
 	h.updateAllMasksLocked()
@@ -359,7 +457,7 @@ func (h *Hub) DeleteBreakpoint(file string, line int32) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if file == "*" && line == 0 {
-		h.breakpoints = make(map[int32]map[string]struct{})
+		h.breakpoints = make(map[int32]map[string]string)
 		h.bpCount = 0
 		h.updateAllMasksLocked()
 		return nil
@@ -480,6 +578,8 @@ func (h *Hub) SelectTarget(id TargetID) error {
 		return ErrTargetNotFound
 	}
 	h.activeTarget = id
+	// The controller now knows about this target; do not announce it again.
+	h.removePendingLocked(id)
 	return nil
 }
 
@@ -499,6 +599,7 @@ func (h *Hub) SelectTargetByName(name string) (TargetID, error) {
 		return 0, ErrTargetNotFound
 	}
 	h.activeTarget = match
+	h.removePendingLocked(match)
 	return match, nil
 }
 
@@ -580,12 +681,6 @@ func (h *Hub) resumeTarget(id TargetID, mode StepMode, resumeAll bool) error {
 		return ErrTargetNotFound
 	}
 
-	callOnResume := false
-	if h.inPausedState {
-		h.inPausedState = false
-		callOnResume = true
-	}
-
 	// Configure step state on the focused target.
 	tgt.resumeGen++
 	tgt.initialPause = false
@@ -594,6 +689,9 @@ func (h *Hub) resumeTarget(id TargetID, mode StepMode, resumeAll bool) error {
 	tgt.stepMode = mode
 	switch mode {
 	case StepOver, StepOut:
+		// pausedThread is nil when the target is running; the next line hook
+		// then captures the running thread and depth (see OnEvent), as
+		// MobDebug does when OVER/OUT arrive while its debuggee runs.
 		tgt.stepThread = tgt.pausedThread
 		tgt.stepDepth = stackDepth(tgt.pausedCont)
 	default:
@@ -606,12 +704,21 @@ func (h *Hub) resumeTarget(id TargetID, mode StepMode, resumeAll bool) error {
 		tgt.resuming = true
 		tgt.resumeCh <- resumeCmd{}
 	}
+	h.removePendingLocked(tgt.id)
+	// Any resume command ends the controller-visible stop.
+	h.stopVisible = false
 
 	if resumeAll && h.cfg.PauseMode == PauseAll {
 		for _, other := range h.targets {
 			if other == tgt {
 				continue
 			}
+			// Keep a queued breakpoint/step/watch/suspend stop paused so it is
+			// announced below rather than lost; queued entry pauses resume.
+			if other.status == StatusPaused && !other.resuming && h.isPendingLocked(other.id) && other.pausedReason != StopEntry {
+				continue
+			}
+			h.removePendingLocked(other.id)
 			other.resumeGen++
 			other.initialPause = false
 			other.suspendRequested = false
@@ -627,12 +734,22 @@ func (h *Hub) resumeTarget(id TargetID, mode StepMode, resumeAll bool) error {
 		}
 	}
 
+	callOnResume := false
+	if h.inPausedState && !h.hasUnresumingPausedLocked() {
+		h.inPausedState = false
+		callOnResume = true
+	}
+	promoted, promote := h.promotePendingLocked()
+
 	onResume := h.cfg.OnResume
 	h.notifyStateLocked()
 	h.mu.Unlock()
 
 	if callOnResume && onResume != nil {
 		onResume()
+	}
+	if promote {
+		h.emitEvent(promoted)
 	}
 	return nil
 }
@@ -699,12 +816,13 @@ func (h *Hub) Stack(id TargetID) ([]FrameInfo, error) {
 		return nil, ErrTargetNotFound
 	}
 	baseDir := h.baseDir
+	baseDirGen := h.baseDirGen.Load()
 	caseInsensitive := h.cfg.CaseInsensitive
 	h.mu.Unlock()
 
 	var frames []FrameInfo
 	err := h.DoOnPaused(tgt.id, func(_ *rt.Thread, c rt.Cont) error {
-		frames = tgt.collectStack(c, baseDir, caseInsensitive)
+		frames = tgt.collectStack(c, baseDir, baseDirGen, caseInsensitive)
 		return nil
 	})
 	if err != nil {
@@ -713,8 +831,9 @@ func (h *Hub) Stack(id TargetID) ([]FrameInfo, error) {
 	return frames, nil
 }
 
-// Eval compiles and evaluates a Lua chunk in the scope of 1-based Lua frame
-// frameLevel (default 1) on paused target id (0 = active), bounded by
+// Eval compiles and evaluates a Lua chunk in the scope of 1-based frame
+// frameLevel (default 1, numbered as in Stack, Go frames included; a Go frame
+// has no locals so only globals are visible) on paused target id (0 = active), bounded by
 // Config.EvalLimits.
 func (h *Hub) Eval(id TargetID, chunk string, frameLevel int) ([]rt.Value, error) {
 	h.mu.Lock()
@@ -737,6 +856,67 @@ func (h *Hub) Eval(id TargetID, chunk string, frameLevel int) ([]rt.Value, error
 		return nil, err
 	}
 	return results, nil
+}
+
+func (h *Hub) removePendingLocked(id TargetID) {
+	for i, pid := range h.pendingStops {
+		if pid == id {
+			h.pendingStops = append(h.pendingStops[:i], h.pendingStops[i+1:]...)
+			return
+		}
+	}
+}
+
+func (h *Hub) isPendingLocked(id TargetID) bool {
+	for _, pid := range h.pendingStops {
+		if pid == id {
+			return true
+		}
+	}
+	return false
+}
+
+// promotePendingLocked makes the first queued, still-paused target the
+// visible stop (see Hub.stopVisible) and returns the event to emit after
+// hub.mu is released. It does nothing while a stop is visible.
+func (h *Hub) promotePendingLocked() (PauseInfo, bool) {
+	if h.stopVisible {
+		return PauseInfo{}, false
+	}
+	for len(h.pendingStops) > 0 {
+		id := h.pendingStops[0]
+		h.pendingStops = h.pendingStops[1:]
+		tgt := h.targets[id]
+		if tgt == nil || tgt.status != StatusPaused || tgt.resuming {
+			continue
+		}
+		h.stopVisible = true
+		h.activeTarget = id
+		if tgt.pausedFile != "" {
+			h.lastFile = tgt.pausedFile
+		}
+		if h.cfg.PauseMode == PauseAll {
+			h.freezeOthersLocked(tgt)
+		}
+		info := tgt.pauseInfoLocked()
+		if info.Reason == StopEntry {
+			info.Reason = StopSuspend
+		}
+		return info, true
+	}
+	return PauseInfo{}, false
+}
+
+// freezeOthersLocked asks every other attached VM to pause silently at its
+// next safepoint (PauseAll all-stop).
+func (h *Hub) freezeOthersLocked(tgt *target) {
+	for _, other := range h.targets {
+		if other != tgt && (other.status != StatusPaused || other.resuming) {
+			other.suspendRequested = true
+			other.pauseAllSecondary = true
+			other.updateMaskLocked()
+		}
+	}
 }
 
 func (h *Hub) resolveTargetLocked(id TargetID) *target {
@@ -802,9 +982,6 @@ func (tgt *target) desiredMaskLocked() rt.DebugHookFlags {
 	if tgt.exitRequested || tgt.stepMode != StepNone || tgt.suspendRequested || h.bpCount > 0 || len(h.watches) > 0 {
 		mask |= rt.HookFlagLine
 	}
-	if h.clientAttached {
-		mask |= rt.HookFlagError
-	}
 	return mask
 }
 
@@ -841,11 +1018,12 @@ func (tgt *target) normalizeRawPath(raw, baseDir string, caseInsensitive bool) (
 
 // normalizeCodePath returns the cached normalized (display, key) for c.
 // Only called on tgt's VM goroutine (no locking needed on codePathCache).
-func (tgt *target) normalizeCodePath(c *rt.Code, baseDir string, caseInsensitive bool) (display, key string) {
+// gen must be snapshotted alongside baseDir under hub.mu so concurrent
+// SetBaseDir calls can never poison the cache with a mismatched pair.
+func (tgt *target) normalizeCodePath(c *rt.Code, baseDir string, gen uint64, caseInsensitive bool) (display, key string) {
 	if c == nil {
 		return "", ""
 	}
-	gen := tgt.hub.baseDirGen.Load()
 	if cached, ok := tgt.codePathCache[c]; ok && cached.gen == gen {
 		return cached.display, cached.key
 	}
@@ -854,9 +1032,9 @@ func (tgt *target) normalizeCodePath(c *rt.Code, baseDir string, caseInsensitive
 	return display, key
 }
 
-func (tgt *target) normalizeContPath(c rt.Cont, baseDir string, caseInsensitive bool) (display, key string) {
-	if lc, ok := c.(*rt.LuaCont); ok && lc.Closure != nil {
-		return tgt.normalizeCodePath(lc.Closure.Code, baseDir, caseInsensitive)
+func (tgt *target) normalizeContPath(c rt.Cont, baseDir string, gen uint64, caseInsensitive bool) (display, key string) {
+	if lc, ok := rt.UnwrapCont(c).(*rt.LuaCont); ok && lc.Closure != nil {
+		return tgt.normalizeCodePath(lc.Closure.Code, baseDir, gen, caseInsensitive)
 	}
 	if c != nil {
 		if info := c.DebugInfo(); info != nil {
@@ -872,27 +1050,11 @@ func (tgt *target) OnEvent(t *rt.Thread, c rt.Cont, event rt.DebugEvent, line in
 
 	switch event {
 	case rt.DebugEventError:
-		curErr := t.CurrentError()
-		if curErr == nil || errors.Is(curErr, ErrDebugExit) {
-			return nil
-		}
-		h.mu.Lock()
-		baseDir := h.baseDir
-		caseInsensitive := h.cfg.CaseInsensitive
-		attached := h.clientAttached
-		h.mu.Unlock()
-		if !attached {
-			return nil
-		}
-		file, _ := tgt.normalizeContPath(c, baseDir, caseInsensitive)
-		h.emitEvent(PauseInfo{
-			TargetID:   tgt.id,
-			TargetName: tgt.name,
-			Reason:     StopError,
-			File:       file,
-			Line:       line,
-			Error:      curErr,
-		})
+		// Not used: the runtime raises this event whenever the current run
+		// loop has no pcall, which includes errors an outer pcall (across a
+		// Go boundary such as table.sort) or coroutine.resume will still
+		// catch. Uncaught errors are reported by the embedder through
+		// ReportUncaughtError once the program has actually ended.
 		return nil
 
 	case rt.DebugEventLine:
@@ -910,6 +1072,7 @@ func (tgt *target) OnEvent(t *rt.Thread, c rt.Cont, event rt.DebugEvent, line in
 		}
 
 		baseDir := h.baseDir
+		baseDirGen := h.baseDirGen.Load()
 		caseInsensitive := h.cfg.CaseInsensitive
 		startGen := tgt.resumeGen
 
@@ -935,24 +1098,32 @@ func (tgt *target) OnEvent(t *rt.Thread, c rt.Cont, event rt.DebugEvent, line in
 				} else {
 					reason = StopStep
 				}
-			case StepOver:
+			case StepOver, StepOut:
+				if tgt.stepThread == nil {
+					// Step requested while running: this line is the origin.
+					tgt.stepThread = t
+					tgt.stepDepth = stackDepth(c)
+					break
+				}
+				if tgt.stepMode == StepOut {
+					if t == tgt.stepThread {
+						if stackDepth(c) < tgt.stepDepth {
+							shouldPause = true
+							reason = StopStep
+						}
+					} else if tgt.stepThread.Status() != rt.ThreadOK {
+						// Stepped coroutine yielded or finished: pause in the resumer right after resume returns.
+						shouldPause = true
+						reason = StopStep
+					}
+					break
+				}
 				if t == tgt.stepThread {
 					if stackDepth(c) <= tgt.stepDepth {
 						shouldPause = true
 						reason = StopStep
 					}
-				} else if tgt.stepThread != nil && tgt.stepThread.Status() != rt.ThreadOK {
-					// Stepped coroutine yielded or finished: pause in the resumer right after resume returns.
-					shouldPause = true
-					reason = StopStep
-				}
-			case StepOut:
-				if t == tgt.stepThread {
-					if stackDepth(c) < tgt.stepDepth {
-						shouldPause = true
-						reason = StopStep
-					}
-				} else if tgt.stepThread != nil && tgt.stepThread.Status() != rt.ThreadOK {
+				} else if tgt.stepThread.Status() != rt.ThreadOK {
 					// Stepped coroutine yielded or finished: pause in the resumer right after resume returns.
 					shouldPause = true
 					reason = StopStep
@@ -963,7 +1134,7 @@ func (tgt *target) OnEvent(t *rt.Thread, c rt.Cont, event rt.DebugEvent, line in
 		// 2. Breakpoint check (O(1) line map lookup before path normalization).
 		if !shouldPause && h.bpCount > 0 {
 			if files := h.breakpoints[line]; len(files) > 0 {
-				_, key := tgt.normalizeContPath(c, baseDir, caseInsensitive)
+				_, key := tgt.normalizeContPath(c, baseDir, baseDirGen, caseInsensitive)
 				if _, hit := files[key]; hit {
 					shouldPause = true
 					reason = StopBreakpoint
@@ -1018,7 +1189,7 @@ func (tgt *target) pause(t *rt.Thread, c rt.Cont, reason StopReason, line int32,
 		return nil
 	}
 
-	file, _ := tgt.normalizeContPath(c, h.baseDir, h.cfg.CaseInsensitive)
+	file, _ := tgt.normalizeContPath(c, h.baseDir, h.baseDirGen.Load(), h.cfg.CaseInsensitive)
 
 	isSecondary := tgt.pauseAllSecondary && reason == StopSuspend
 	pausedDone := make(chan struct{})
@@ -1038,29 +1209,31 @@ func (tgt *target) pause(t *rt.Thread, c rt.Cont, reason StopReason, line int32,
 	tgt.pausedWatch = watchIdx
 	tgt.pausedErr = nil
 	tgt.pausedDone = pausedDone
-	if file != "" && !isSecondary {
-		h.lastFile = file
-	}
-
 	h.pausedCount++
 	callOnPause := false
 	if !h.inPausedState {
 		h.inPausedState = true
 		callOnPause = true
-		h.activeTarget = tgt.id
 	}
-	emitEvt := !isSecondary
+	// Exactly one controller-visible stop at a time (see Hub.stopVisible).
+	emitEvt := false
+	if !isSecondary {
+		if !h.stopVisible {
+			h.stopVisible = true
+			h.activeTarget = tgt.id
+			if file != "" {
+				h.lastFile = file
+			}
+			emitEvt = true
+		} else {
+			h.pendingStops = append(h.pendingStops, tgt.id)
+		}
+	}
 	info := tgt.pauseInfoLocked()
 
 	// Under PauseAll, freeze every other attached VM at its next safepoint.
 	if h.cfg.PauseMode == PauseAll {
-		for _, other := range h.targets {
-			if other != tgt && (other.status != StatusPaused || other.resuming) {
-				other.suspendRequested = true
-				other.pauseAllSecondary = true
-				other.updateMaskLocked()
-			}
-		}
+		h.freezeOthersLocked(tgt)
 	}
 
 	onPause := h.cfg.OnPause
@@ -1096,14 +1269,24 @@ done:
 	tgt.pausedErr = nil
 	tgt.resuming = false
 	h.pausedCount--
+	callOnResume := false
+	if h.pausedCount == 0 && h.inPausedState {
+		h.inPausedState = false
+		callOnResume = true
+	}
 	if exitErr != nil || tgt.detached {
 		tgt.status = StatusIdle
 	} else {
 		tgt.status = StatusRunning
 	}
 	tgt.updateMaskLocked()
+	onResume := h.cfg.OnResume
 	h.notifyStateLocked()
 	h.mu.Unlock()
+
+	if callOnResume && onResume != nil {
+		onResume()
+	}
 
 	return exitErr
 }

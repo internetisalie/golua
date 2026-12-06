@@ -38,36 +38,41 @@ func stackDepth(c rt.Cont) int {
 	return depth
 }
 
-// findLuaFrame returns the Nth (1-based) *rt.LuaCont in the continuation chain
-// starting at top. If level <= 1, it returns the top-most *rt.LuaCont.
-func findLuaFrame(top rt.Cont, level int) *rt.LuaCont {
+// findStackFrame returns the continuation of the 1-based frame level as
+// numbered by collectStack (and so by MobDebug STACK): every continuation
+// with debug info counts, Go frames included, like debug.getinfo levels where
+// C functions are levels too. level < 1 means 1. It returns
+// ErrInvalidStackLevel when level is past the bottom of the stack.
+func findStackFrame(top rt.Cont, level int) (rt.Cont, error) {
 	if level < 1 {
 		level = 1
 	}
 	idx := 0
 	for c := top; c != nil; c = c.Parent() {
-		if lc, ok := c.(*rt.LuaCont); ok {
-			idx++
-			if idx == level {
-				return lc
-			}
+		if c.DebugInfo() == nil {
+			continue
+		}
+		idx++
+		if idx == level {
+			return c, nil
 		}
 	}
-	return nil
+	return nil, ErrInvalidStackLevel
 }
 
 // collectStack builds the full []FrameInfo snapshot for a paused target.
 // Must be called on the target VM's goroutine while paused.
-func (tgt *target) collectStack(top rt.Cont, baseDir string, caseInsensitive bool) []FrameInfo {
+func (tgt *target) collectStack(top rt.Cont, baseDir string, baseDirGen uint64, caseInsensitive bool) []FrameInfo {
 	var frames []FrameInfo
 	for c := top; c != nil; c = c.Parent() {
 		info := c.DebugInfo()
 		if info == nil {
 			continue
 		}
+		unwrapped := rt.UnwrapCont(c)
 		displayFile := info.Source
-		if lc, ok := c.(*rt.LuaCont); ok {
-			displayFile, _ = tgt.normalizeCodePath(lc.Closure.Code, baseDir, caseInsensitive)
+		if lc, ok := unwrapped.(*rt.LuaCont); ok && lc.Closure != nil {
+			displayFile, _ = tgt.normalizeCodePath(lc.Closure.Code, baseDir, baseDirGen, caseInsensitive)
 		} else if info.Source != "" {
 			displayFile, _ = tgt.normalizeRawPath(info.Source, baseDir, caseInsensitive)
 		}
@@ -82,9 +87,18 @@ func (tgt *target) collectStack(top rt.Cont, baseDir string, caseInsensitive boo
 			ShortSource: info.ShortSource,
 		}
 
-		if lc, ok := c.(*rt.LuaCont); ok && lc.Closure != nil {
+		if lc, ok := unwrapped.(*rt.LuaCont); ok && lc.Closure != nil {
 			frame.Locals = collectLocals(lc)
 			frame.Upvalues = collectUpvalues(lc.Closure)
+		} else if !ok {
+			// Go functions have no current line; debug.getinfo reports -1 for
+			// C functions (currentline and linedefined).
+			if frame.CurrentLine == 0 {
+				frame.CurrentLine = -1
+			}
+			if frame.LineDefined == 0 {
+				frame.LineDefined = -1
+			}
 		}
 		frames = append(frames, frame)
 	}

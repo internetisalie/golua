@@ -22,7 +22,7 @@ var marshalFormatFiles = []string{
 	"valuetype.go",
 }
 
-const marshalFormatHash = "8e987294ffe674b21839c58461b3aa3aa3b2725e5f2de6f6686641f0b72a4702"
+const marshalFormatHash = "1c20caa013e62d37e2e203194a65b94de320d027b8a18b13a63bd9ecd4191248"
 
 // TestMarshalFormat is a reminder to bump marshalFormat: it fails when the
 // code in the files that define the format changes.  Comments and layout

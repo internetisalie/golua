@@ -3,6 +3,7 @@ package mobdebug
 import (
 	"fmt"
 	"math"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -10,6 +11,15 @@ import (
 	"github.com/arnodel/golua/debugger"
 	rt "github.com/arnodel/golua/runtime"
 )
+
+var reNumFormat = regexp.MustCompile(`^%[+\-0 #]*([0-9]{1,2})?(\.[0-9]{1,2})?[eEfFgGaA]$`)
+
+func sanitizeNumFormat(f string) string {
+	if reNumFormat.MatchString(f) {
+		return f
+	}
+	return "%.17g"
+}
 
 // SerpentOptions mirrors Paul Kulchenko's Serpent v0.302 options used by
 // MobDebug v0.805 (dump and line).
@@ -54,27 +64,23 @@ func Dump(v rt.Value, opts SerpentOptions) string {
 	if opts.Name == "" {
 		opts.Name = "_"
 	}
-	if opts.NumFormat == "" {
-		opts.NumFormat = "%.17g"
-	}
+	opts.NumFormat = sanitizeNumFormat(opts.NumFormat)
 	return serialize(v, opts)
 }
 
 // Line serializes v using Serpent's single-line format.
 func Line(v rt.Value, opts SerpentOptions) string {
 	opts.Name = ""
-	if opts.NumFormat == "" {
-		opts.NumFormat = "%.17g"
-	}
+	opts.NumFormat = sanitizeNumFormat(opts.NumFormat)
 	return serialize(v, opts)
 }
 
 var luaKeywords = map[string]bool{
 	"and": true, "break": true, "do": true, "else": true, "elseif": true,
-	"end": true, "false": true, "for": true, "function": true, "goto": true,
-	"if": true, "in": true, "local": true, "nil": true, "not": true,
-	"or": true, "repeat": true, "return": true, "then": true, "true": true,
-	"until": true, "while": true,
+	"end": true, "false": true, "for": true, "function": true, "global": true,
+	"goto": true, "if": true, "in": true, "local": true, "nil": true,
+	"not": true, "or": true, "repeat": true, "return": true, "then": true,
+	"true": true, "until": true, "while": true,
 }
 
 func isPlainIdent(s string) bool {
@@ -135,10 +141,7 @@ func serialize(v rt.Value, opts SerpentOptions) string {
 	if maxLevel <= 0 {
 		maxLevel = math.MaxInt
 	}
-	numFmt := opts.NumFormat
-	if numFmt == "" {
-		numFmt = "%.17g"
-	}
+	numFmt := sanitizeNumFormat(opts.NumFormat)
 	st := &serializer{
 		opts:      opts,
 		space:     space,
@@ -195,16 +198,20 @@ func (st *serializer) safestr(v rt.Value) string {
 		return strconv.FormatInt(v.AsInt(), 10)
 	case rt.FloatType:
 		f := v.AsFloat()
-		if !st.opts.NoHuge {
-			if math.IsInf(f, 1) {
-				return "1/0 --[[math.huge]]"
+		if math.IsInf(f, 1) {
+			if st.opts.NoHuge {
+				return "math.huge"
 			}
-			if math.IsInf(f, -1) {
-				return "-1/0 --[[-math.huge]]"
+			return "1/0 --[[math.huge]]"
+		}
+		if math.IsInf(f, -1) {
+			if st.opts.NoHuge {
+				return "-math.huge"
 			}
-			if math.IsNaN(f) {
-				return "0/0"
-			}
+			return "-1/0 --[[-math.huge]]"
+		}
+		if math.IsNaN(f) {
+			return "0/0"
 		}
 		return fmt.Sprintf(st.numFormat, f)
 	case rt.StringType:
@@ -349,6 +356,9 @@ func (st *serializer) val2str(v rt.Value, key rt.Value, insref, path string, pla
 		if st.opts.MaxNum == 0 || len(keys) < st.opts.MaxNum {
 			k := rt.NilValue
 			for {
+				if !st.opts.SortKeys && st.opts.MaxNum > 0 && len(keys) >= st.opts.MaxNum {
+					break
+				}
 				nk, _, ok := tbl.Next(k)
 				if !ok || nk.IsNil() {
 					break
@@ -385,7 +395,10 @@ func (st *serializer) val2str(v rt.Value, key rt.Value, insref, path string, pla
 					pos := len(st.sref) - 1
 					sym := st.gensym(k)
 					kpath, _ := st.safename(st.iname, rt.StringValue(sym))
-					st.sref[pos] = st.val2str(k, rt.StringValue(kpath), kpath, st.iname, true, 0)
+					st.sref[pos] = st.val2str(k, rt.StringValue(kpath), kpath, st.iname, true, level+1)
+					if st.seen[kid] == "" {
+						st.seen[kid] = kpath
+					}
 				}
 				st.sref = append(st.sref, "")
 				pos := len(st.sref) - 1
@@ -398,9 +411,15 @@ func (st *serializer) val2str(v rt.Value, key rt.Value, insref, path string, pla
 				if vid, isVRef := refIdentity(val); isVRef && st.seen[vid] != "" {
 					vstr = st.seen[vid]
 				} else {
-					vstr = st.val2str(val, rt.NilValue, entryPath, "", false, 0)
+					vstr = st.val2str(val, rt.NilValue, entryPath, "", false, level+1)
 				}
 				st.sref[pos] = entryPath + st.space + "=" + st.space + vstr
+				if st.hasMaxLen {
+					st.remLen -= len(st.sref[pos])
+					if st.remLen < 0 {
+						break
+					}
+				}
 			} else {
 				elem := st.val2str(val, k, "", ref, pidx, level+1)
 				out = append(out, elem)
@@ -567,7 +586,7 @@ func ParseParams(line string, base SerpentOptions) (SerpentOptions, map[string]b
 				base.Comment = n
 			}
 		case "numformat":
-			if unq, ok := unquoteLuaString(v); ok {
+			if unq, ok := unquoteLuaString(v); ok && reNumFormat.MatchString(unq) {
 				base.NumFormat = unq
 			}
 		}
@@ -589,13 +608,25 @@ func extractTrailingParams(line string) (string, bool) {
 	for i := len(trimmed) - 1; i >= 0; i-- {
 		c := trimmed[i]
 		if inStr != 0 {
-			if c == inStr && (i == 0 || trimmed[i-1] != '\\') {
-				inStr = 0
+			if c == inStr {
+				bs := 0
+				for j := i - 1; j >= 0 && trimmed[j] == '\\'; j-- {
+					bs++
+				}
+				if bs%2 == 0 {
+					inStr = 0
+				}
 			}
 			continue
 		}
 		if c == '"' || c == '\'' {
-			inStr = c
+			bs := 0
+			for j := i - 1; j >= 0 && trimmed[j] == '\\'; j-- {
+				bs++
+			}
+			if bs%2 == 0 {
+				inStr = c
+			}
 			continue
 		}
 		if c == '}' {

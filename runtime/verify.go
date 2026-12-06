@@ -44,7 +44,13 @@ func (c *Code) verify() error {
 	if len(c.code) == 0 {
 		return fmt.Errorf("no code")
 	}
-	for _, lv := range c.Locals {
+	if len(c.lines) != 0 && len(c.lines) != len(c.code) {
+		return fmt.Errorf("%d line numbers for %d opcodes", len(c.lines), len(c.code))
+	}
+	if len(c.ParamNames()) != 0 && len(c.ParamNames()) != int(c.ParamCount) {
+		return fmt.Errorf("%d parameter names for %d parameters", len(c.ParamNames()), c.ParamCount)
+	}
+	for _, lv := range c.Locals() {
 		switch {
 		case lv.Reg == 0 || int(lv.Reg) >= int(c.RegCount):
 			return fmt.Errorf("local %q register %d outside the frame (%d registers)", lv.Name, lv.Reg, c.RegCount)

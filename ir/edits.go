@@ -145,6 +145,23 @@ func (e *Edits) Apply(c Code) Code {
 	if len(c.Locals) > 0 {
 		locals := make([]LocalVar, len(c.Locals))
 		for i, lv := range c.Locals {
+			if len(e.rename) > 0 {
+				r := lv.Reg
+				for steps := 0; steps < len(e.rename); steps++ {
+					to, ok := e.rename[r]
+					if !ok || to == r {
+						break
+					}
+					if int(to) < len(c.Registers) && int(lv.Reg) < len(c.Registers) && c.Registers[to].IsCell != c.Registers[lv.Reg].IsCell {
+						break
+					}
+					r = to
+				}
+				if r != lv.Reg {
+					lv.Reg = r
+					lv.ReadOnly = true
+				}
+			}
 			start := lv.StartInstr
 			if start < 0 {
 				start = 0

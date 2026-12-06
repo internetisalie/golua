@@ -153,6 +153,7 @@ func (kc *ConstantCompiler) ProcessCode(c ir.Code) {
 		EndOffset:       end,
 		UpvalueCount:    int16(len(c.UpvalueDests)),
 		UpNames:         c.UpNames,
+		ParamNames:      c.ParamNames,
 		Locals:          codeLocals,
 		RegCount:        int16(len(regAllocator.regs)),
 		EntryLoads:      regAllocator.entryLoads,

@@ -50,17 +50,37 @@ func (s *Server) OutputWriter(stream string, orig io.Writer) io.Writer {
 	return ow
 }
 
-// WrapStdout installs a MobDebug stdout interceptor on r. Call after
-// lib.LoadAll(r) so r.Stdout is populated.
-func (s *Server) WrapStdout(r *rt.Runtime) {
+// UnregisterOutputWriter removes a writer returned by OutputWriter from the
+// Server's active writer list and clears any buffered bytes.
+func (s *Server) UnregisterOutputWriter(w io.Writer) {
+	if ow, ok := w.(*outputWriter); ok && ow.srv == s {
+		ow.reset()
+		s.unregisterOutputWriter(ow)
+	}
+}
+
+// WrapStdout installs a MobDebug stdout interceptor on r and returns a cleanup
+// function that restores r.Stdout and unregisters the interceptor from s.
+// Call after lib.LoadAll(r) so r.Stdout is populated.
+func (s *Server) WrapStdout(r *rt.Runtime) func() {
 	if r == nil {
-		return
+		return func() {}
 	}
 	orig := r.Stdout
 	if orig == nil {
 		orig = os.Stdout
 	}
-	r.Stdout = s.OutputWriter("stdout", orig)
+	wrapped := s.OutputWriter("stdout", orig)
+	r.Stdout = wrapped
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			if r.Stdout == wrapped {
+				r.Stdout = orig
+			}
+			s.UnregisterOutputWriter(wrapped)
+		})
+	}
 }
 
 func (w *outputWriter) Write(p []byte) (int, error) {
@@ -79,11 +99,11 @@ func (w *outputWriter) Write(p []byte) (int, error) {
 		n = len(p)
 	}
 
-	// Line-buffer chunks so multi-Write calls like Lua's print(a, b) emit one
-	// clean "204 Output stdout <len>\n...\n" frame per line.
-	var toSend []byte
+	// Line-buffer chunks and hold w.mu across sendOutput so concurrent Write
+	// and flush calls emit 204 Output frames strictly in order.
 	w.mu.Lock()
 	w.pending = append(w.pending, p...)
+	var toSend []byte
 	if idx := bytes.LastIndexByte(w.pending, '\n'); idx >= 0 {
 		toSend = make([]byte, idx+1)
 		copy(toSend, w.pending[:idx+1])
@@ -93,11 +113,10 @@ func (w *outputWriter) Write(p []byte) (int, error) {
 		copy(toSend, w.pending)
 		w.pending = w.pending[:0]
 	}
-	w.mu.Unlock()
-
 	if len(toSend) > 0 {
 		_ = sess.sendOutput(w.stream, toSend)
 	}
+	w.mu.Unlock()
 	return n, err
 }
 
@@ -110,9 +129,14 @@ func (w *outputWriter) flush(sess *session) {
 	toSend := make([]byte, len(w.pending))
 	copy(toSend, w.pending)
 	w.pending = w.pending[:0]
-	w.mu.Unlock()
-
 	if sess != nil {
 		_ = sess.sendOutput(w.stream, toSend)
 	}
+	w.mu.Unlock()
+}
+
+func (w *outputWriter) reset() {
+	w.mu.Lock()
+	w.pending = w.pending[:0]
+	w.mu.Unlock()
 }

@@ -6,11 +6,17 @@ import (
 	rt "github.com/arnodel/golua/runtime"
 )
 
+type debugExitError struct{}
+
+func (debugExitError) Error() string     { return "debugger exit" }
+func (debugExitError) Uncatchable() bool { return true }
+
 var (
 	// ErrDebugExit is returned from Debugger.OnEvent when the controller issues
-	// an EXIT command. Embedders / CLI runners can check errors.Is(err, ErrDebugExit)
+	// an EXIT command. It implements runtime.UncatchableError so Lua pcall/xpcall
+	// cannot swallow it. Embedders / CLI runners can check errors.Is(err, ErrDebugExit)
 	// to distinguish a clean debugger-requested stop from a Lua runtime error.
-	ErrDebugExit = errors.New("debugger exit")
+	ErrDebugExit error = debugExitError{}
 
 	// ErrTargetNotFound is returned when an operation references an unknown TargetID or name.
 	ErrTargetNotFound = errors.New("debugger target not found")
@@ -20,6 +26,10 @@ var (
 
 	// ErrInvalidWatch is returned when deleting a watch index that does not exist.
 	ErrInvalidWatch = errors.New("invalid watch index")
+
+	// ErrInvalidStackLevel is returned by Eval when the requested frame level
+	// is beyond the paused target's call stack.
+	ErrInvalidStackLevel = errors.New("invalid stack level")
 
 	// ErrInvalidLine is returned when setting or deleting a breakpoint on an invalid line.
 	ErrInvalidLine = errors.New("invalid breakpoint line")

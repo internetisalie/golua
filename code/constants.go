@@ -33,6 +33,7 @@ type Code struct {
 	UpvalueCount           int16      // Number of upvalues
 	RegCount               int16      // Number of registers needed to run the code
 	UpNames                []string   // Names of the upvalues
+	ParamNames             []string   // Names of fixed parameters (len == ParamCount)
 	Locals                 []LocalVar // Local variable debug metadata
 	EntryLoads             []EntryLoad
 	LineDefined            int32 // First line of function definition (0 for main chunk)

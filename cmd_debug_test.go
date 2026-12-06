@@ -313,11 +313,18 @@ func TestCLIDebugListenMidRunAttachAndSuspend(t *testing.T) {
 	dir := t.TempDir()
 	scriptPath := filepath.Join(dir, "loop.lua")
 	src := `running = true
+want_ping = true
 n = 0
 while running do
   n = n + 1
+  if want_ping then
+    want_ping = false
+    print("LOOP_RUNNING")
+    io.stdout:flush()
+  end
 end
 print("LOOP_DONE")
+io.stdout:flush()
 `
 	if err := os.WriteFile(scriptPath, []byte(src), 0644); err != nil {
 		t.Fatalf("write script: %v", err)
@@ -325,8 +332,10 @@ print("LOOP_DONE")
 
 	// No -debug-wait: script starts spinning immediately!
 	cmd := exec.Command(bin, "-debug-listen", "127.0.0.1:0", "-debug-basedir", dir, scriptPath)
-	var stdout bytes.Buffer
-	cmd.Stdout = &stdout
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("StdoutPipe: %v", err)
+	}
 	stderrPipe, err := cmd.StderrPipe()
 	if err != nil {
 		t.Fatalf("StderrPipe: %v", err)
@@ -335,9 +344,35 @@ print("LOOP_DONE")
 		t.Fatalf("start golua: %v", err)
 	}
 
+	stdoutLines := make(chan string, 16)
+	go func() {
+		sc := bufio.NewScanner(stdoutPipe)
+		for sc.Scan() {
+			stdoutLines <- sc.Text()
+		}
+		close(stdoutLines)
+	}()
+	waitStdout := func(want string) {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case line, ok := <-stdoutLines:
+				if !ok {
+					t.Fatalf("stdout closed before %q appeared", want)
+				}
+				if line == want {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for stdout line %q", want)
+			}
+		}
+	}
+
 	addr := readListeningAddr(t, stderrPipe)
-	// Let the Lua loop execute freely before attaching mid-run.
-	time.Sleep(40 * time.Millisecond)
+	// Wait until the Lua loop is deterministically running before attaching mid-run.
+	waitStdout("LOOP_RUNNING")
 
 	conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
 	if err != nil {
@@ -353,10 +388,12 @@ print("LOOP_DONE")
 		t.Fatalf("mid-run STACK = %q, want loop.lua frame", line)
 	}
 
-	// Resume, let it spin, then SUSPEND mid-run.
+	// Arm ping, resume, wait for loop iteration confirmation, then SUSPEND mid-run.
+	c.send("EXEC want_ping = true")
+	_ = c.readLengthPrefixed("200 OK ")
 	c.send("RUN")
 	c.expectOK()
-	time.Sleep(25 * time.Millisecond)
+	waitStdout("LOOP_RUNNING")
 	c.send("SUSPEND")
 	pauseLine := c.readLine()
 	if !strings.HasPrefix(pauseLine, "202 Paused loop.lua ") {
@@ -368,11 +405,9 @@ print("LOOP_DONE")
 	_ = c.readLengthPrefixed("200 OK ")
 	c.send("DONE")
 
+	waitStdout("LOOP_DONE")
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("golua exited with error: %v", err)
-	}
-	if got := strings.TrimSpace(stdout.String()); got != "LOOP_DONE" {
-		t.Fatalf("stdout = %q, want LOOP_DONE", got)
 	}
 }
 

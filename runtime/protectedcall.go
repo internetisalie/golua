@@ -71,7 +71,7 @@ func (t *Thread) ProtectedCall(name string, f Value, args []Value, handler Calla
 	}
 	t.protectedCallDepth = p.depth
 	t.Push(c, args...)
-	_ = t.triggerCall(t, c)
+	_ = t.triggerCallEvent(c)
 	return c
 }
 
@@ -93,7 +93,9 @@ func (p *protectedCall) PushEtc(r *Runtime, etc []Value) {
 // RunInThread implements Cont.RunInThread: the function has returned.
 func (p *protectedCall) RunInThread(t *Thread) (Cont, error) {
 	t.protectedCallDepth = p.depth - 1
-	_ = t.triggerReturn(t, p)
+	if err := t.triggerReturnEvent(p); err != nil {
+		return nil, err
+	}
 	p.next.Push(t.Runtime, BoolValue(true))
 	p.next.PushEtc(t.Runtime, p.results)
 	return p.next, nil
@@ -106,7 +108,7 @@ func (p *protectedCall) caught(t *Thread, err error) Cont {
 	// The variables that the function and what it called had left to close
 	// are closed, with the error.  If that fails the error is the new one.
 	err = t.cleanupCloseStack(p, p.closeStackHeight, err)
-	_ = t.triggerReturn(t, p)
+	_ = t.triggerReturnEvent(p)
 	p.next.Push(t.Runtime, BoolValue(false))
 	p.next.Push(t.Runtime, ErrorValue(err))
 	return p.next
@@ -126,8 +128,14 @@ func (p *protectedCall) Parent() Cont {
 // traceback as the Go function that made it.
 func (p *protectedCall) DebugInfo() *DebugInfo {
 	return &DebugInfo{
-		Source: "[Go]",
-		Name:   p.name,
+		Source:          "[Go]",
+		ShortSource:     "[Go]",
+		Name:            p.name,
+		What:            "C",
+		LineDefined:     -1,
+		LastLineDefined: -1,
+		CurrentLine:     0,
+		IsVararg:        true,
 	}
 }
 

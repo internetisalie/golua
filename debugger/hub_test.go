@@ -16,7 +16,7 @@ import (
 
 func newTestRuntime(t *testing.T) *rt.Runtime {
 	t.Helper()
-	r := rt.New(io.Discard)
+	r := rt.New(io.Discard, rt.WithDebugInfo())
 	t.Cleanup(lib.LoadAll(r))
 	return r
 }
@@ -658,25 +658,51 @@ return counter
 func TestUnhandledErrorEvent(t *testing.T) {
 	r := newTestRuntime(t)
 	hub := debugger.NewHub(debugger.Config{})
-	hub.Attach("main", r)
+	id := hub.Attach("main", r)
 	hub.BeginSession(false)
 	defer hub.Done()
 
-	done := runAsync(r, "@err.lua", "pcall(function() error('caught') end)\nerror('kaboom')\n")
-	if err := <-done; err == nil {
+	// Errors caught by pcall, by a pcall across a Go boundary (table.sort's
+	// comparator), and by coroutine.resume must not be reported: they do not
+	// end the program.
+	src := `pcall(function() error('caught') end)
+pcall(function() table.sort({3, 2, 1}, function() error('sortcmp') end) end)
+coroutine.resume(coroutine.create(function() error('incoro') end))
+error('kaboom')
+`
+	done := runAsync(r, "@err.lua", src)
+	runErr := <-done
+	if runErr == nil {
 		t.Fatal("expected error from script")
 	}
+	select {
+	case info := <-hub.Events():
+		t.Fatalf("unexpected event before ReportUncaughtError: %+v", info)
+	default:
+	}
 
+	hub.ReportUncaughtError(id, runErr)
 	select {
 	case info := <-hub.Events():
 		if info.Reason != debugger.StopError {
 			t.Fatalf("reason = %v, want StopError", info.Reason)
+		}
+		if info.TargetID != id {
+			t.Fatalf("target = %v, want %v", info.TargetID, id)
 		}
 		if info.Error == nil || !strings.Contains(info.Error.Error(), "kaboom") {
 			t.Fatalf("unexpected error: %v", info.Error)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for StopError event")
+	}
+
+	// ErrDebugExit is a clean stop, not an error.
+	hub.ReportUncaughtError(id, debugger.ErrDebugExit)
+	select {
+	case info := <-hub.Events():
+		t.Fatalf("unexpected event for ErrDebugExit: %+v", info)
+	default:
 	}
 }
 

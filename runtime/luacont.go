@@ -111,7 +111,9 @@ RunLoop:
 	for {
 		t.RequireCPU(1)
 
-		if dbgLineActive || t.DebugHooks.areFlagsEnabled(HookFlagLine) {
+		// One test for Lua line hooks and the Debugger: either may be on
+		// (see DebugHooks.dbgFlags), and triggerLineEvent checks which.
+		if (t.DebugHookFlags|t.dbgFlags)&HookFlagLine != 0 && int(pc) < len(lines) {
 			line := lines[pc]
 			if line > 0 && line != lastLine {
 				lastLine, c.lastLine, c.pc = line, line, pc // the hook can ask where this is
@@ -135,63 +137,78 @@ RunLoop:
 			case code.OpAdd:
 				res, ok = Add(x, y)
 				if !ok {
+					c.pc = pc
 					res, err = binaryArithFallback(t, metaAdd, x, y)
 				}
 			case code.OpSub:
 				res, ok = Sub(x, y)
 				if !ok {
+					c.pc = pc
 					res, err = binaryArithFallback(t, metaSub, x, y)
 				}
 			case code.OpMul:
 				res, ok = Mul(x, y)
 				if !ok {
+					c.pc = pc
 					res, err = binaryArithFallback(t, metaMul, x, y)
 				}
 			case code.OpDiv:
 				res, ok = Div(x, y)
 				if !ok {
+					c.pc = pc
 					res, err = binaryArithFallback(t, metaDiv, x, y)
 				}
 			case code.OpFloorDiv:
 				res, ok, err = Idiv(x, y)
 				if !ok {
+					c.pc = pc
 					res, err = binaryArithFallback(t, metaIdiv, x, y)
 				}
 			case code.OpMod:
 				res, ok, err = Mod(x, y)
 				if !ok {
+					c.pc = pc
 					res, err = binaryArithFallback(t, metaMod, x, y)
 				}
 			case code.OpPow:
 				res, ok = Pow(x, y)
 				if !ok {
+					c.pc = pc
 					res, err = binaryArithFallback(t, metaPow, x, y)
 				}
 
 			// Bitwise
 
 			case code.OpBitAnd:
+				c.pc = pc
 				res, err = band(t, x, y)
 			case code.OpBitOr:
+				c.pc = pc
 				res, err = bor(t, x, y)
 			case code.OpBitXor:
+				c.pc = pc
 				res, err = bxor(t, x, y)
 			case code.OpShiftL:
+				c.pc = pc
 				res, err = shl(t, x, y)
 			case code.OpShiftR:
+				c.pc = pc
 				res, err = shr(t, x, y)
 
 			// Comparison
 
 			case code.OpEq:
+				c.pc = pc
 				var r bool
 				r, err = eq(t, x, y)
 				res = BoolValue(r)
 			case code.OpLt:
+				c.pc = pc
 				var r bool
 				r, err = Lt(t, x, y)
 				res = BoolValue(r)
 			case code.OpLeq:
+				c.pc = pc
 				var r bool
 				r, err = le(t, x, y)
 				res = BoolValue(r)
@@ -199,6 +216,7 @@ RunLoop:
 			// Concatenation
 
 			case code.OpConcat:
+				c.pc = pc
 				res, err = Concat(t, x, y)
 			default:
 				panic("unsupported")
@@ -236,10 +254,10 @@ RunLoop:
 					t.RequireCPU(1)
 					val = *slot
 				} else {
+					c.pc = pc
 					var err error
 					val, err = Index(t, coll, idx)
 					if err != nil {
-						c.pc = pc
 						return nil, err
 					}
 				}
@@ -249,9 +267,12 @@ RunLoop:
 				if slot != nil && !slot.IsNil() && !val.IsNil() {
 					t.RequireCPU(1)
 					*slot = val
-				} else if err := SetIndex(t, coll, idx, val); err != nil {
+				} else {
 					c.pc = pc
-					return nil, err
+					err := SetIndex(t, coll, idx, val)
+					if err != nil {
+						return nil, err
+					}
 				}
 			}
 			pc++
@@ -261,16 +282,18 @@ RunLoop:
 			coll := getReg(regs, opcode.GetB())
 			key := constAt(consts, uintptr(opcode.GetK8()))
 			hint := hintAt(c.slotCache, pc)
+			c.pc = pc
 			if !opcode.GetF() {
 				val, err := indexStringAt(t, coll, key, hint)
 				if err != nil {
-					c.pc = pc
 					return nil, err
 				}
 				setReg(regs, reg, val)
-			} else if err := setIndexStringAt(t, coll, key, getReg(regs, reg), hint); err != nil {
-				c.pc = pc
-				return nil, err
+			} else {
+				err := setIndexStringAt(t, coll, key, getReg(regs, reg), hint)
+				if err != nil {
+					return nil, err
+				}
 			}
 			pc++
 			continue RunLoop
@@ -310,11 +333,14 @@ RunLoop:
 				case code.OpNeg:
 					res, ok = Unm(val)
 					if !ok {
+						c.pc = pc
 						res, err = unaryArithFallback(t, metaUnm, val)
 					}
 				case code.OpBitNot:
+					c.pc = pc
 					res, err = bnot(t, val)
 				case code.OpLen:
+					c.pc = pc
 					res, err = Len(t, val)
 				case code.OpCont, code.OpTailCont:
 					// Continue, inlined by hand: the compiler won't, as
@@ -330,6 +356,7 @@ RunLoop:
 					case *GoFunction:
 						res = ContValue(NewGoCont(t, f, next))
 					default:
+						c.pc = pc
 						var cont Cont
 						cont, err = continueCall(t, val, next)
 						res = ContValue(cont)
@@ -385,12 +412,12 @@ RunLoop:
 					// indexed as any value is, so it needn't be a table.
 					env := getReg(regs, dst) // rA = _ENV
 					// val is rB = index (name)
+					c.pc = pc
 					v, err := Index(t, env, val)
 					if err == nil && !v.IsNil() {
 						err = fmt.Errorf("global '%s' already defined", val.AsString())
 					}
 					if err != nil {
-						c.pc = pc
 						return nil, err
 					}
 					pc++
@@ -483,9 +510,10 @@ RunLoop:
 						next = NewGoCont(t, f, cnext)
 					default:
 						if next, isCont = callee.TryCont(); !isCont {
+							c.pc = pc
 							var err error
-							if next, err = continueCall(t, callee, cnext); err != nil {
-								c.pc = pc
+							next, err = continueCall(t, callee, cnext)
+							if err != nil {
 								return nil, err
 							}
 						}
@@ -578,9 +606,10 @@ RunLoop:
 					}
 				} else {
 					// Truncate close stack
+					c.pc = pc
 					h := c.closeStackBase + int(opcode.GetClStackOffset())
-					if err := t.cleanupCloseStack(c, h, nil); err != nil {
-						c.pc = pc
+					err := t.cleanupCloseStack(c, h, nil)
+					if err != nil {
 						return nil, err
 					}
 				}
@@ -707,9 +736,9 @@ RunLoop:
 			// The predicates: the comparison decides the jump.
 
 			case code.OpIfEq:
+				c.pc = pc
 				r, err := eq(t, getReg(regs, opcode.GetB()), getReg(regs, opcode.GetC()))
 				if err != nil {
-					c.pc = pc
 					return nil, err
 				}
 				newPC := jumpAfter(opcodes, pc, r != opcode.Negated())
@@ -719,9 +748,9 @@ RunLoop:
 				pc = newPC
 				continue RunLoop
 			case code.OpIfLt:
+				c.pc = pc
 				r, err := Lt(t, getReg(regs, opcode.GetB()), getReg(regs, opcode.GetC()))
 				if err != nil {
-					c.pc = pc
 					return nil, err
 				}
 				newPC := jumpAfter(opcodes, pc, r != opcode.Negated())
@@ -731,9 +760,9 @@ RunLoop:
 				pc = newPC
 				continue RunLoop
 			case code.OpIfLeq:
+				c.pc = pc
 				r, err := le(t, getReg(regs, opcode.GetB()), getReg(regs, opcode.GetC()))
 				if err != nil {
-					c.pc = pc
 					return nil, err
 				}
 				newPC := jumpAfter(opcodes, pc, r != opcode.Negated())
@@ -920,7 +949,22 @@ func (c *LuaCont) ActiveLocals() []LocalSlot {
 // Varargs returns a copy of the vararg values active in c, if c is a vararg
 // function whose vararg register is live at the current PC.
 func (c *LuaCont) Varargs() []Value {
-	arr := c.varargSlice()
+	arr, tbl := c.varargSource()
+	if tbl != nil {
+		n, err := varargTableN(tbl)
+		if err != nil || n == 0 {
+			return nil
+		}
+		out := make([]Value, n)
+		if tbl.array != nil && int64(len(tbl.array.values)) >= n {
+			copy(out, tbl.array.values[:n])
+			return out
+		}
+		for i := int64(1); i <= n; i++ {
+			out[i-1] = tbl.Get(IntValue(i))
+		}
+		return out
+	}
 	if len(arr) == 0 {
 		return nil
 	}
@@ -929,9 +973,9 @@ func (c *LuaCont) Varargs() []Value {
 	return out
 }
 
-func (c *LuaCont) varargSlice() []Value {
+func (c *LuaCont) varargSource() ([]Value, *Table) {
 	if c == nil || c.Closure == nil || c.Code == nil || !c.IsVararg || len(c.registers) == 0 {
-		return nil
+		return nil, nil
 	}
 	pc := c.activePC()
 	for _, lv := range c.Locals() {
@@ -939,12 +983,22 @@ func (c *LuaCont) varargSlice() []Value {
 			continue
 		}
 		if pc >= lv.StartPC && pc < lv.EndPC && int(lv.Reg) < len(c.registers) {
-			if arr, ok := c.readLocalVar(lv).iface.([]Value); ok {
-				return arr
+			v := c.readLocalVar(lv)
+			if arr, ok := v.iface.([]Value); ok {
+				return arr, nil
+			}
+			if tbl, ok := v.TryTable(); ok {
+				return nil, tbl
+			}
+			if v.IsNil() && len(c.acc) > 0 {
+				return c.acc, nil
 			}
 		}
 	}
-	return nil
+	if len(c.acc) > 0 {
+		return c.acc, nil
+	}
+	return nil, nil
 }
 
 // GetLocal returns the name and value of the local variable at 1-based index
@@ -954,8 +1008,15 @@ func (c *LuaCont) GetLocal(index int) (string, Value, bool) {
 		return "", NilValue, false
 	}
 	if index < 0 {
-		arr := c.varargSlice()
+		arr, tbl := c.varargSource()
 		i := -index - 1
+		if tbl != nil {
+			n, err := varargTableN(tbl)
+			if err != nil || int64(i) < 0 || int64(i) >= n {
+				return "", NilValue, false
+			}
+			return "(vararg)", tbl.Get(IntValue(int64(i + 1))), true
+		}
 		if i < 0 || i >= len(arr) {
 			return "", NilValue, false
 		}
@@ -987,8 +1048,16 @@ func (c *LuaCont) SetLocal(index int, val Value) (string, bool) {
 		return "", false
 	}
 	if index < 0 {
-		arr := c.varargSlice()
+		arr, tbl := c.varargSource()
 		i := -index - 1
+		if tbl != nil {
+			n, err := varargTableN(tbl)
+			if err != nil || int64(i) < 0 || int64(i) >= n {
+				return "", false
+			}
+			tbl.Set(IntValue(int64(i+1)), val)
+			return "(vararg)", true
+		}
 		if i < 0 || i >= len(arr) {
 			return "", false
 		}

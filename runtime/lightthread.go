@@ -179,7 +179,10 @@ func (t *Thread) runLight(c Cont, isCall bool) (stop lightStop, err error) {
 
 func (t *Thread) runLightLoop(c Cont, isCall bool) (lightStop, error) {
 	if isCall {
-		_ = t.triggerCall(t, c)
+		t.syncDebugger()
+		if err := t.triggerCallEvent(c); err != nil {
+			return lightEnded, err
+		}
 	}
 	for c != nil {
 		if t.weakRefPool.HasPending() {

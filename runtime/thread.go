@@ -101,6 +101,39 @@ func NewThread(r *Runtime) *Thread {
 	}
 }
 
+// NewEvalThread creates a running, non-yieldable thread out of a Runtime for
+// executing debugger evaluations (such as EXEC or watch expressions).
+// Because its status is ThreadOK and noYieldDepth is 1, attempting to call
+// coroutine.yield() returns a normal Lua error instead of panicking, and
+// creating, resuming, or closing child coroutines inside the evaluation works
+// cleanly.
+func NewEvalThread(r *Runtime) *Thread {
+	r.RequireSize(unsafe.Sizeof(Thread{}))
+	return &Thread{
+		status:       ThreadOK,
+		noYieldDepth: 1,
+		Runtime:      r,
+	}
+}
+
+// UncatchableError may be implemented by errors that must unwind immediately
+// past Lua pcall/xpcall/coroutine.resume boundaries and message handlers (for
+// example, a debugger EXIT abort).
+type UncatchableError interface {
+	error
+	Uncatchable() bool
+}
+
+// IsUncatchableError reports whether err (or a wrapped error inside err)
+// implements UncatchableError with Uncatchable() == true.
+func IsUncatchableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ue UncatchableError
+	return errors.As(err, &ue) && ue.Uncatchable()
+}
+
 // ensureResumeCh makes the channel that the thread waits on for values from
 // another thread, if it has none.  A thread needs it from when it has a
 // goroutine, or waits for one that has: it must be there before the other
@@ -213,6 +246,12 @@ func (t *Thread) runContinuation(c Cont, isCall bool) (err error) {
 // A handler that fails is given its own error, and so on, a limited number
 // of times.
 func (t *Thread) contAfterError(c Cont, err error) (Cont, error) {
+	if IsUncatchableError(err) {
+		for p := protectedCallFor(c); p != nil; p = protectedCallFor(p) {
+			t.protectedCallDepth = p.depth - 1
+		}
+		return nil, err
+	}
 	rtErr := ToError(err)
 	if !rtErr.Handled() {
 		rtErr = rtErr.AddContext(c, -1)
@@ -557,6 +596,10 @@ func (t *Thread) pushToBeClosed(v Value) error {
 // Truncate the close stack to size h, calling the __close metamethods in the
 // context of the given continuation c and feeding them with the given error.
 func (t *Thread) cleanupCloseStack(c Cont, h int, err error) error {
+	if IsUncatchableError(err) {
+		t.closeStack.truncate(h)
+		return err
+	}
 	closeStack := &t.closeStack
 	for closeStack.size() > h {
 		v, _ := closeStack.pop()

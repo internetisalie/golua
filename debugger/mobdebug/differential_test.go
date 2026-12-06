@@ -837,6 +837,12 @@ func TestLunarParserCompatibilityFixtures(t *testing.T) {
 	}
 	client := newTestClient(t, conn)
 	defer client.close()
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	if err := srv.WaitForClient(waitCtx); err != nil {
+		waitCancel()
+		t.Fatalf("WaitForClient: %v", err)
+	}
+	waitCancel()
 
 	src := `local up_num = -42
 local up_str = "hello\nworld"
@@ -1223,6 +1229,12 @@ func TestWireCoroutineResumeAndYield(t *testing.T) {
 			}
 			client := newTestClient(t, conn)
 			defer client.close()
+			waitCtx, waitCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			if err := srv.WaitForClient(waitCtx); err != nil {
+				waitCancel()
+				t.Fatalf("WaitForClient: %v", err)
+			}
+			waitCancel()
 
 			src := `local co = coroutine.create(function()
   touch()
@@ -1290,6 +1302,12 @@ result = after1 + v2
 			}
 			client := newTestClient(t, conn)
 			defer client.close()
+			waitCtx, waitCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			if err := srv.WaitForClient(waitCtx); err != nil {
+				waitCancel()
+				t.Fatalf("WaitForClient: %v", err)
+			}
+			waitCancel()
 
 			src := `local co = coroutine.create(function()
   local a = 10

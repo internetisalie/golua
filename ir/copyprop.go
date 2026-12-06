@@ -184,6 +184,39 @@ func PropagateCopies(c Code) Code {
 		if mv, ok := asMove(e.Current(i)); ok && !e.Deleted(i) && plain(mv.Dst) && reads[mv.Dst] == 0 {
 			e.Delete(i)
 			reads[mv.Src]--
+			// If this was the sole write to mv.Dst and mv.Src is a plain
+			// register never written inside mv.Dst's local scope(s) (e.g. a
+			// numeric for-loop variable aliased to the loop counter), preserve
+			// debug local visibility by redirecting LocalVar entries to mv.Src.
+			if writes[mv.Dst] == 1 && plain(mv.Src) && len(c.Locals) > 0 {
+				canAlias := false
+				conflict := false
+				for _, lv := range c.Locals {
+					if lv.Reg != mv.Dst {
+						continue
+					}
+					if i > lv.StartInstr {
+						conflict = true
+						break
+					}
+					for j := lv.StartInstr; j < lv.EndInstr && j < len(instrs); j++ {
+						if e.Deleted(j) {
+							continue
+						}
+						if slices.Contains(e.Current(j).Writes(), mv.Src) {
+							conflict = true
+							break
+						}
+					}
+					if conflict {
+						break
+					}
+					canAlias = true
+				}
+				if canAlias && !conflict {
+					e.RenameReads(mv.Dst, mv.Src)
+				}
+			}
 		}
 	}
 	return e.Apply(c)

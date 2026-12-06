@@ -115,3 +115,16 @@ func (c *Termination) Reset() {
 		c.etc = new([]Value)
 	}
 }
+
+// UnwrapCont returns the underlying non-Termination continuation if c is a
+// *Termination wrapping a parent continuation (for example, across a metamethod
+// or debug hook boundary). Otherwise it returns c unchanged.
+func UnwrapCont(c Cont) Cont {
+	for {
+		term, ok := c.(*Termination)
+		if !ok || term.parent == nil {
+			return c
+		}
+		c = term.parent
+	}
+}
