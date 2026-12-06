@@ -1,0 +1,214 @@
+package debugger
+
+import (
+	"io"
+
+	"github.com/arnodel/golua/code"
+	rt "github.com/arnodel/golua/runtime"
+)
+
+const proxyCompliance = rt.ComplyCpuSafe | rt.ComplyMemSafe | rt.ComplyTimeSafe | rt.ComplyIoSafe
+
+type watchEntry struct {
+	id   int
+	expr string
+	unit *code.Unit
+}
+
+// compileWatch syntax-checks and compiles a watch expression once into an
+// immutable *code.Unit that can be safely loaded into any attached VM.
+func compileWatch(expr string) (*code.Unit, error) {
+	compiler := rt.New(io.Discard)
+	unit, _, err := compiler.CompileLuaChunk("=watch", []byte("return ("+expr+")"))
+	if err != nil {
+		return nil, err
+	}
+	return unit, nil
+}
+
+// findFrameEnv returns the _ENV upvalue of clos if present, else r.GlobalEnv().
+func findFrameEnv(r *rt.Runtime, clos *rt.Closure) rt.Value {
+	if clos != nil && clos.Code != nil {
+		n := int(clos.Code.UpvalueCount)
+		for i := 0; i < n && i < len(clos.Code.UpNames); i++ {
+			if clos.Code.UpNames[i] == "_ENV" {
+				v := clos.GetUpvalue(i)
+				if !v.IsNil() {
+					return v
+				}
+				break
+			}
+		}
+	}
+	return rt.TableValue(r.GlobalEnv())
+}
+
+// Phase 5 extension points for local lookup/assignment in frame proxy _ENV.
+func lookupFrameLocal(_ *rt.LuaCont, _ string) (rt.Value, bool) {
+	return rt.NilValue, false
+}
+
+func assignFrameLocal(_ *rt.LuaCont, _ string, _ rt.Value) bool {
+	return false
+}
+
+// buildFrameEnv builds a live proxy _ENV table for evaluating EXEC chunks and
+// watches in the scope of frame cont. Reads and writes resolve locals ->
+// upvalues -> frame _ENV / globals without mutating frame snapshots.
+func buildFrameEnv(r *rt.Runtime, pausedThread *rt.Thread, targetCont rt.Cont, cfgEnv func(*rt.Thread, rt.Cont) *rt.Table) *rt.Table {
+	if cfgEnv != nil {
+		if custom := cfgEnv(pausedThread, targetCont); custom != nil {
+			return custom
+		}
+	}
+	lc, _ := targetCont.(*rt.LuaCont)
+	var clos *rt.Closure
+	if lc != nil {
+		clos = lc.Closure
+	}
+	fallbackEnv := findFrameEnv(r, clos)
+
+	indexFn := rt.NewGoFunction(func(et *rt.Thread, c *rt.GoCont) (rt.Cont, error) {
+		keyVal := c.Arg(1)
+		if key, ok := keyVal.TryString(); ok {
+			if lc != nil {
+				if val, found := lookupFrameLocal(lc, key); found {
+					return c.PushingNext1(et.Runtime, val), nil
+				}
+			}
+			if clos != nil && clos.Code != nil {
+				n := int(clos.Code.UpvalueCount)
+				for i := 0; i < n && i < len(clos.Code.UpNames); i++ {
+					if clos.Code.UpNames[i] == key {
+						return c.PushingNext1(et.Runtime, clos.GetUpvalue(i)), nil
+					}
+				}
+			}
+		}
+		val, err := rt.Index(et, fallbackEnv, keyVal)
+		if err != nil {
+			return nil, err
+		}
+		return c.PushingNext1(et.Runtime, val), nil
+	}, "debugger.__index", 2, false, rt.NoYieldAcross)
+
+	newIndexFn := rt.NewGoFunction(func(et *rt.Thread, c *rt.GoCont) (rt.Cont, error) {
+		keyVal := c.Arg(1)
+		val := c.Arg(2)
+		if key, ok := keyVal.TryString(); ok {
+			if lc != nil && assignFrameLocal(lc, key, val) {
+				return c.Next(), nil
+			}
+			if clos != nil && clos.Code != nil {
+				n := int(clos.Code.UpvalueCount)
+				for i := 0; i < n && i < len(clos.Code.UpNames); i++ {
+					if clos.Code.UpNames[i] == key {
+						clos.SetUpvalue(i, val)
+						return c.Next(), nil
+					}
+				}
+			}
+		}
+		if err := rt.SetIndex(et, fallbackEnv, keyVal, val); err != nil {
+			return nil, err
+		}
+		return c.Next(), nil
+	}, "debugger.__newindex", 3, false, rt.NoYieldAcross)
+
+	rt.SolemnlyDeclareCompliance(proxyCompliance, indexFn, newIndexFn)
+
+	mt := rt.NewTable()
+	mt.Set(rt.StringValue("__index"), rt.FunctionValue(indexFn))
+	mt.Set(rt.StringValue("__newindex"), rt.FunctionValue(newIndexFn))
+
+	proxy := rt.NewTable()
+	proxy.SetMetatable(mt)
+	return proxy
+}
+
+// evalChunkOnVM compiles and runs chunk on the paused VM goroutine inside an
+// isolated evaluation context (bounded by limits if non-zero) without touching
+// the paused thread's stack or charging the paused VM's quotas.
+func evalChunkOnVM(
+	r *rt.Runtime,
+	pausedThread *rt.Thread,
+	pausedCont rt.Cont,
+	frameLevel int,
+	chunk string,
+	limits rt.RuntimeResources,
+	cfgEnv func(*rt.Thread, rt.Cont) *rt.Table,
+) ([]rt.Value, error) {
+	var targetCont rt.Cont
+	if lc := findLuaFrame(pausedCont, frameLevel); lc != nil {
+		targetCont = lc
+	} else {
+		targetCont = pausedCont
+	}
+
+	evalThread := rt.NewThread(r)
+	evalThread.SetInDebugger(true)
+	defer evalThread.SetInDebugger(false)
+
+	var results []rt.Value
+	err := evalThread.CallIsolatedEvalContext(limits, func() error {
+		env := buildFrameEnv(r, pausedThread, targetCont, cfgEnv)
+		clos, err := r.CompileAndLoadLuaChunk("=eval", []byte(chunk), rt.TableValue(env))
+		if err != nil {
+			return err
+		}
+		term := rt.NewTerminationWith(nil, 0, true)
+		if err := rt.Call(evalThread, rt.FunctionValue(clos), nil, term); err != nil {
+			return err
+		}
+		etc := term.Etc()
+		results = make([]rt.Value, len(etc))
+		copy(results, etc)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return results, nil
+}
+
+// evalWatchesOnVM evaluates compiled watches in ascending ID order on the VM
+// goroutine while parent quota accounting is suspended. Errors (including quota
+// termination in EvalLimits) are treated as falsy, matching MobDebug semantics.
+func evalWatchesOnVM(
+	r *rt.Runtime,
+	pausedThread *rt.Thread,
+	cont rt.Cont,
+	watches []*watchEntry,
+	limits rt.RuntimeResources,
+	cfgEnv func(*rt.Thread, rt.Cont) *rt.Table,
+) (int, bool) {
+	if len(watches) == 0 {
+		return 0, false
+	}
+	resume := r.SuspendAccounting()
+	defer resume()
+
+	evalThread := rt.NewThread(r)
+	evalThread.SetInDebugger(true)
+	defer evalThread.SetInDebugger(false)
+
+	env := buildFrameEnv(r, pausedThread, cont, cfgEnv)
+	envVal := rt.TableValue(env)
+
+	for _, w := range watches {
+		var matched bool
+		err := evalThread.CallIsolatedEvalContext(limits, func() error {
+			clos := r.LoadLuaUnit(w.unit, envVal)
+			val, callErr := rt.Call1(evalThread, rt.FunctionValue(clos))
+			if callErr != nil {
+				return callErr
+			}
+			matched = rt.Truth(val)
+			return nil
+		})
+		if err == nil && matched {
+			return w.id, true
+		}
+	}
+	return 0, false
+}

@@ -46,6 +46,8 @@ func TestAsError(t *testing.T) {
 }
 
 func TestToError(t *testing.T) {
+	errHello := errors.New("hello")
+	errHi := errors.New("hi")
 	tests := []struct {
 		name string
 		arg  error
@@ -63,20 +65,24 @@ func TestToError(t *testing.T) {
 		},
 		{
 			name: "non nil *Error",
-			arg:  errors.New("hello"),
-			want: NewError(StringValue("hello")),
+			arg:  errHello,
+			want: &Error{message: StringValue("hello"), cause: errHello},
 		},
 		{
 			name: "string error",
-			arg:  errors.New("hi"),
-			want: NewError(StringValue("hi")),
+			arg:  errHi,
+			want: &Error{message: StringValue("hi"), cause: errHi},
 		},
 		// TODO: Add test cases.
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := ToError(tt.arg); !reflect.DeepEqual(got, tt.want) {
+			got := ToError(tt.arg)
+			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("ToError() = %v, want %v", got, tt.want)
+			}
+			if tt.want != nil && !errors.Is(got, tt.arg) {
+				t.Errorf("errors.Is(%v, %v) = false, want true", got, tt.arg)
 			}
 		})
 	}

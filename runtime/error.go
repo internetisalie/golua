@@ -15,6 +15,7 @@ type Error struct {
 	handled bool
 	lineno  int
 	source  string
+	cause   error
 }
 
 // NewError returns a new error with the given message and no context.
@@ -24,6 +25,10 @@ func NewError(message Value) *Error {
 
 func newHandledError(message Value) *Error {
 	return &Error{message: message, handled: true}
+}
+
+func newHandledErrorWithCause(message Value, cause error) *Error {
+	return &Error{message: message, handled: true, cause: cause}
 }
 
 // AsError check if err can be converted to an *Error and returns that if
@@ -42,7 +47,7 @@ func ToError(err error) *Error {
 	if ok {
 		return rtErr
 	}
-	return NewError(StringValue(err.Error()))
+	return &Error{message: StringValue(err.Error()), cause: err}
 }
 
 // ErrorValue extracts a Value from err.  If err is an *Error then it returns
@@ -68,6 +73,7 @@ func (e *Error) AddContext(c Cont, depth int) *Error {
 		lineno:  -1,
 		source:  "?",
 		message: e.message,
+		cause:   e.cause,
 	}
 	if depth == 0 {
 		return e
@@ -115,6 +121,14 @@ func (e *Error) Value() Value {
 // has processed it).
 func (e *Error) Handled() bool {
 	return e.handled
+}
+
+// Unwrap returns the underlying Go error if this Error was created from one via ToError.
+func (e *Error) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
 }
 
 // Error implements the error interface.

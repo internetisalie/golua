@@ -83,6 +83,16 @@ func (r *Runtime) newCodeDebug(paramNames []string, locals []code.LocalVar) *cod
 	return &codeDebug{paramNames: paramNames, locals: locals}
 }
 
+// Source returns the chunk source name for this compiled function.
+func (c *Code) Source() string {
+	return c.source
+}
+
+// Name returns the compiled name of this function.
+func (c *Code) Name() string {
+	return c.name
+}
+
 // RefactorConsts returns an equivalent *Code this consts "refactored", which
 // means that the consts are slimmed down to only contains the constants
 // required for the function.
