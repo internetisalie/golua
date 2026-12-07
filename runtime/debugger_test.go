@@ -80,7 +80,7 @@ func TestDebuggerEvents(t *testing.T) {
 	defer lib.LoadAll(r)()
 
 	dbg := &testDebugger{}
-	r.SetDebugger(dbg, rt.HookFlagLine|rt.HookFlagCall|rt.HookFlagReturn|rt.HookFlagError)
+	hd := r.AddDebugger(dbg, rt.HookFlagLine|rt.HookFlagCall|rt.HookFlagReturn|rt.HookFlagError)
 
 	src := `local function leaf(x)
 	return x + 1
@@ -125,7 +125,8 @@ return (not ok) and y or 0
 
 	// Now trigger an unhandled error and verify DebugEventError fires with CurrentError().
 	dbg2 := &testDebugger{}
-	r.SetDebugger(dbg2, rt.HookFlagError)
+	hd.Remove()
+	r.AddDebugger(dbg2, rt.HookFlagError)
 	_, err = runChunk(t, r, "@boom.lua", "local a = 1\nerror('unhandled boom')\n")
 	if err == nil {
 		t.Fatal("expected unhandled error")
@@ -155,7 +156,7 @@ func TestDebuggerCoroutines(t *testing.T) {
 	}, 0, false)
 
 	dbg := &testDebugger{}
-	r.SetDebugger(dbg, rt.HookFlagLine)
+	r.AddDebugger(dbg, rt.HookFlagLine)
 
 	src := `
 local light = coroutine.create(function()
@@ -198,7 +199,7 @@ func TestDebuggerIndependentFromLuaHooks(t *testing.T) {
 	defer lib.LoadAll(r)()
 
 	dbg := &testDebugger{}
-	r.SetDebugger(dbg, rt.HookFlagLine)
+	r.AddDebugger(dbg, rt.HookFlagLine)
 
 	// Script installs and clears its own debug.sethook mid-function, AND sets a
 	// hook from inside an __index metamethod to verify immediate activation.
@@ -264,7 +265,7 @@ func TestDebuggerLastLineDeduplicationAndSingleLineLoop(t *testing.T) {
 	defer lib.LoadAll(r)()
 
 	dbg := &testDebugger{}
-	r.SetDebugger(dbg, rt.HookFlagLine)
+	r.AddDebugger(dbg, rt.HookFlagLine)
 
 	src := `local function id(x) return x end
 local a = id(1) + id(2)
@@ -337,7 +338,7 @@ func TestDebuggerAsyncAttachBreaksTightLoop(t *testing.T) {
 	}
 
 	// Attach debugger concurrently from another goroutine while the single-line loop spins.
-	r.SetDebugger(dbg, rt.HookFlagLine)
+	hd := r.AddDebugger(dbg, rt.HookFlagLine)
 
 	select {
 	case err := <-done:
@@ -345,7 +346,7 @@ func TestDebuggerAsyncAttachBreaksTightLoop(t *testing.T) {
 			t.Fatalf("got err %v, want %v", err, stopErr)
 		}
 	case <-time.After(2 * time.Second):
-		r.SetDebugger(nil, 0)
+		hd.Remove()
 		t.Fatal("timed out waiting for async-attached debugger to break single-line loop")
 	}
 }
@@ -355,7 +356,7 @@ func TestDebuggerSetInDebuggerSuppressesEvents(t *testing.T) {
 	defer lib.LoadAll(r)()
 
 	dbg := &testDebugger{}
-	r.SetDebugger(dbg, rt.HookFlagLine|rt.HookFlagCall|rt.HookFlagReturn)
+	r.AddDebugger(dbg, rt.HookFlagLine|rt.HookFlagCall|rt.HookFlagReturn)
 
 	r.MainThread().SetInDebugger(true)
 	if !r.MainThread().InDebugger() {
@@ -429,7 +430,7 @@ func TestSuspendAccounting(t *testing.T) {
 			return nil
 		},
 	}
-	r.SetDebugger(dbg, rt.HookFlagLine)
+	r.AddDebugger(dbg, rt.HookFlagLine)
 
 	val, err := runChunk(t, r, "@main.lua", "local sum = 0\nfor i = 1, 50 do sum = sum + i end\nreturn sum\n")
 	if err != nil {

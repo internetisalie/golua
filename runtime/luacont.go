@@ -109,7 +109,7 @@ func (c *LuaCont) RunInThread(t *Thread) (Cont, error) {
 	regs := c.registers
 RunLoop:
 	for {
-		t.RequireCPU(1)
+		t.requireOpCPU(c, pc)
 
 		// One test for Lua line hooks and the Debugger: either may be on
 		// (see DebugHooks.dbgFlags), and triggerLineEvent checks which.

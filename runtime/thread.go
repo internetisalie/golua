@@ -88,6 +88,7 @@ type Thread struct {
 	body        Callable     // What the thread runs, until it has started
 	term        *Termination // Receives what the body returns
 	resumed     bool         // The thread was resumed and its yield has yet to return
+	closing     bool         // Closed while suspended (set by getResumeValues; in resumed's padding)
 	resumedWith []Value      // The values of that resume, which the yield returns
 }
 
@@ -196,7 +197,16 @@ func (t *Thread) runContinuation(c Cont, isCall bool) (err error) {
 	// traceback shows the continuation it stopped in.
 	current := t.currentCont
 	t.runContinuationDepth++
+	// done is set on every return after this: if it is not set when the
+	// deferred function runs, a Go panic is unwinding the loop.  That is
+	// told without recover(), which would stop the panic.
+	done := false
 	defer func() {
+		if !done {
+			// t.currentCont is the continuation this loop was running:
+			// inner loops have put it back.
+			t.triggerAbortEvent(t.currentCont)
+		}
 		if noYield {
 			t.noYieldDepth--
 		}
@@ -211,6 +221,7 @@ func (t *Thread) runContinuation(c Cont, isCall bool) (err error) {
 	if isCall {
 		t.syncDebugger()
 		if err := t.triggerCallEvent(c); err != nil {
+			done = true
 			return err
 		}
 	}
@@ -225,11 +236,13 @@ func (t *Thread) runContinuation(c Cont, isCall bool) (err error) {
 		if err != nil {
 			next, err = t.contAfterError(c, err)
 			if err != nil {
+				done = true
 				return err
 			}
 		}
 		c = next
 	}
+	done = true
 	return
 }
 
@@ -463,6 +476,10 @@ func (t *Thread) call(c Callable, args []Value, next Cont) error {
 func (t *Thread) getResumeValues() ([]Value, error) {
 	res := <-t.resumeCh
 	if res.exception != nil {
+		if _, ok := res.exception.(threadClose); ok {
+			// Not an abort for a Debugger: see triggerAbortEvent.
+			t.closing = true
+		}
 		panic(res.exception)
 	}
 	return res.args, res.err

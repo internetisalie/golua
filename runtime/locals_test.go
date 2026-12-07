@@ -58,7 +58,7 @@ func TestLocalsInspectionAndMutation(t *testing.T) {
 			return nil
 		},
 	}
-	r.SetDebugger(dbg, rt.HookFlagLine)
+	r.AddDebugger(dbg, rt.HookFlagLine)
 
 	src := `local function shadowAndBox(p1, p2)
 	local dead = "still-alive-in-debug"
@@ -228,7 +228,7 @@ return f()
 				return nil
 			},
 		}
-		r.SetDebugger(dbg, rt.HookFlagLine)
+		r.AddDebugger(dbg, rt.HookFlagLine)
 		val, err := runChunk(t, r, "@dead.lua", src)
 		if err != nil || val.AsInt() != 456 {
 			t.Fatalf("debugInfo=%v: val=%v err=%v", debugInfo, val, err)
@@ -422,7 +422,7 @@ return demo
 			return nil
 		},
 	}
-	r.SetDebugger(dbg, rt.HookFlagLine)
+	r.AddDebugger(dbg, rt.HookFlagLine)
 	res, err := rt.Call1(r.MainThread(), unmVal, rt.IntValue(10), rt.IntValue(20), rt.StringValue("extra"))
 	if err != nil || res.AsInt() != 30 {
 		t.Fatalf("call unmarshalled demo: res=%v err=%v", res, err)

@@ -112,7 +112,8 @@ func (h *Hub) hasUnresumingPausedLocked() bool {
 }
 
 // Attach registers a *rt.Runtime VM with the Hub and installs a runtime.Debugger hook.
-// When no session/breakpoints/watches are active, the VM runs with debugMask == 0.
+// When no session/breakpoints/watches are active, the hub's Debugger asks for
+// no events.  Other Debuggers attached to the runtime are left alone.
 func (h *Hub) Attach(name string, r *rt.Runtime, opts ...TargetOption) TargetID {
 	var tc targetConfig
 	for _, opt := range opts {
@@ -149,11 +150,11 @@ func (h *Hub) Attach(name string, r *rt.Runtime, opts ...TargetOption) TargetID 
 	if h.activeTarget == 0 {
 		h.activeTarget = id
 	}
-	mask := tgt.desiredMaskLocked()
+	// Under h.mu, so that no mask update can come before the handle.
+	// Other Debuggers attached to r are not affected.
+	tgt.dbg = r.AddDebugger(tgt, tgt.desiredMaskLocked())
 	h.notifyStateLocked()
 	h.mu.Unlock()
-
-	r.SetDebugger(tgt, mask)
 	return id
 }
 
@@ -201,7 +202,7 @@ func (h *Hub) Detach(id TargetID) {
 	h.notifyStateLocked()
 	h.mu.Unlock()
 
-	tgt.rt.SetDebugger(nil, 0)
+	tgt.dbg.Remove()
 	if callOnResume && onResume != nil {
 		onResume()
 	}
@@ -269,7 +270,7 @@ func (h *Hub) Done() {
 		tgt.pauseAllSecondary = false
 		tgt.initialPause = false
 		tgt.exitRequested = false
-		tgt.rt.SetDebugMask(0)
+		tgt.dbg.SetMask(0)
 		if tgt.status == StatusPaused && !tgt.resuming {
 			tgt.resuming = true
 			tgt.resumeCh <- resumeCmd{}
@@ -340,7 +341,7 @@ func (h *Hub) Exit() {
 		tgt.suspendRequested = false
 		tgt.pauseAllSecondary = false
 		tgt.initialPause = false
-		tgt.rt.SetDebugMask(rt.HookFlagLine)
+		tgt.dbg.SetMask(rt.HookFlagLine)
 		if tgt.status == StatusPaused && !tgt.resuming {
 			tgt.resuming = true
 			tgt.resumeCh <- resumeCmd{exit: true}
@@ -941,6 +942,7 @@ type target struct {
 	id           TargetID
 	name         string
 	rt           *rt.Runtime
+	dbg          *rt.DebuggerHandle // tgt attached to rt, set in Attach under hub.mu
 	sourcePrefix string
 	sourceMapper func(string) string
 
@@ -989,7 +991,7 @@ func (tgt *target) desiredMaskLocked() rt.DebugHookFlags {
 }
 
 func (tgt *target) updateMaskLocked() {
-	tgt.rt.SetDebugMask(tgt.desiredMaskLocked())
+	tgt.dbg.SetMask(tgt.desiredMaskLocked())
 }
 
 func (tgt *target) pauseInfoLocked() PauseInfo {
@@ -1058,6 +1060,10 @@ func (tgt *target) OnEvent(t *rt.Thread, c rt.Cont, event rt.DebugEvent, line in
 		// Go boundary such as table.sort) or coroutine.resume will still
 		// catch. Uncaught errors are reported by the embedder through
 		// ReportUncaughtError once the program has actually ended.
+		return nil
+
+	case rt.DebugEventAbort:
+		// Not asked for (see desiredMaskLocked).
 		return nil
 
 	case rt.DebugEventLine:

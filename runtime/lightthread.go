@@ -166,6 +166,7 @@ func (t *Thread) runLight(c Cont, isCall bool) (stop lightStop, err error) {
 		t.resumeDepth--
 		t.runContinuationDepth--
 		if panicking {
+			t.triggerAbortEvent(t.currentCont)
 			// The context has run out of resources: nothing more runs in
 			// it, not even to close what the thread had to close.
 			t.closeStack.truncate(0)

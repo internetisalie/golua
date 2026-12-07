@@ -30,6 +30,9 @@ type runtimeContextManager struct {
 
 	status RuntimeContextStatus
 
+	// The termination of the context, once status is StatusKilled.
+	termination error
+
 	parent *runtimeContextManager
 
 	messageHandler Callable
@@ -154,6 +157,7 @@ func (m *runtimeContextManager) PushContext(ctx RuntimeContextDef) {
 	m.suspendDepth = 0
 	m.workDir = resolveWorkDir(m.workDir, ctx.WorkDir)
 	m.status = StatusLive
+	m.termination = nil
 	m.messageHandler = ctx.MessageHandler
 	m.parent = &parent
 	if ctx.GCPolicy == IsolateGCPolicy || ctx.HardLimits.Millis > 0 || ctx.HardLimits.Cpu > 0 || ctx.HardLimits.Memory > 0 {
@@ -284,6 +288,7 @@ func (m *runtimeContextManager) PushIsolatedEvalContext(limits RuntimeResources)
 	m.suspendDepth = 0
 	m.stopLevel = 0
 	m.status = StatusLive
+	m.termination = nil
 	m.weakRefPool = NewWeakPool()
 	m.gcPolicy = IsolateGCPolicy
 	m.parent = &parent
@@ -305,6 +310,20 @@ func (m *runtimeContextManager) RequireCPU(cpuAmount uint64) {
 		// The path with limit is "outlined" so RequireCPU can be inlined,
 		// minimising the overhead when there is no limit.
 		m.requireCPU(cpuAmount)
+	}
+}
+
+// requireOpCPU is RequireCPU(1) for the opcode at pc of c, in the run loop.
+// When CPU is tracked it first records pc in c, so that if the context is
+// terminated here a Debugger's abort event sees the frame at the opcode it
+// stopped at (the run loop otherwise keeps pc to itself).  That costs a store
+// next to a call that is made anyway, and nothing when CPU is not tracked.
+//
+// Important for this function to inline.
+func (m *runtimeContextManager) requireOpCPU(c *LuaCont, pc int32) {
+	if m.trackCpu {
+		c.pc = pc
+		m.requireCPU(1)
 	}
 }
 
@@ -447,6 +466,15 @@ func (m *runtimeContextManager) LinearRequire(cpuFactor uint64, amt uint64) {
 	m.RequireMem(0)
 }
 
+// terminationError returns the error that terminated the current context, or
+// nil if it is not terminated.
+func (m *runtimeContextManager) terminationError() error {
+	if m.status != StatusKilled {
+		return nil
+	}
+	return m.termination
+}
+
 // KillContext forcefully terminates the context with the message "force kill".
 func (m *runtimeContextManager) KillContext() {
 	m.TerminateContext("force kill")
@@ -458,9 +486,11 @@ func (m *runtimeContextManager) TerminateContext(format string, args ...interfac
 		return
 	}
 	m.status = StatusKilled
-	panic(ContextTerminationError{
+	err := ContextTerminationError{
 		message: fmt.Sprintf(format, args...),
-	})
+	}
+	m.termination = err
+	panic(err)
 }
 
 // FSAccess returns the filesystem access allowed in the current context.

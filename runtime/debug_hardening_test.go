@@ -71,7 +71,7 @@ func TestHardeningEnterDebuggerSuppressesLightCoroutines(t *testing.T) {
 			return nil
 		},
 	}
-	r.SetDebugger(dbg, rt.HookFlagLine|rt.HookFlagCall|rt.HookFlagReturn)
+	r.AddDebugger(dbg, rt.HookFlagLine|rt.HookFlagCall|rt.HookFlagReturn)
 
 	evalSrc := `
 		local co = coroutine.create(function()
@@ -120,7 +120,7 @@ func TestHardeningUncatchableErrorUnwindsAll(t *testing.T) {
 			return nil
 		},
 	}
-	r.SetDebugger(dbg, rt.HookFlagLine)
+	r.AddDebugger(dbg, rt.HookFlagLine)
 
 	src := `
 		msgh_called = false
@@ -268,7 +268,7 @@ func TestHardeningNamedVarargInspectionAndMutation(t *testing.T) {
 			return nil
 		},
 	}
-	r.SetDebugger(dbg, rt.HookFlagLine)
+	r.AddDebugger(dbg, rt.HookFlagLine)
 
 	src := `local function f(x, ...args)
 	local y = x + 1
@@ -317,7 +317,7 @@ func TestHardeningEntryLineParamsPopulated(t *testing.T) {
 			return nil
 		},
 	}
-	r.SetDebugger(dbg, rt.HookFlagLine)
+	r.AddDebugger(dbg, rt.HookFlagLine)
 
 	src := `local function f(a, b, ...)
 	local c = a + b
@@ -353,7 +353,7 @@ func TestHardeningMidRunAttachInsideMetamethod(t *testing.T) {
 	}
 
 	r.SetEnvGoFunc(r.GlobalEnv(), "attach_now", func(th *rt.Thread, c *rt.GoCont) (rt.Cont, error) {
-		r.SetDebugger(dbg, rt.HookFlagLine)
+		r.AddDebugger(dbg, rt.HookFlagLine)
 		return c.Next(), nil
 	}, 0, false)
 
@@ -441,7 +441,7 @@ func TestHardeningLightThreadAndProtectedCallDebugEvents(t *testing.T) {
 			return nil
 		},
 	}
-	r.SetDebugger(dbg, rt.HookFlagCall|rt.HookFlagReturn)
+	r.AddDebugger(dbg, rt.HookFlagCall|rt.HookFlagReturn)
 
 	src := `
 		local co = coroutine.create(function()

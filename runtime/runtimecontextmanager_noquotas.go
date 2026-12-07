@@ -160,6 +160,12 @@ func (m *runtimeContextManager) FSAccess() *safeio.FSAccess {
 	return safeio.Unrestricted
 }
 
+// terminationError is nil: without quotas the termination of a context is
+// not recorded.
+func (m *runtimeContextManager) terminationError() error {
+	return nil
+}
+
 func (m *runtimeContextManager) TerminateContext(format string, args ...interface{}) {
 	// I don't know if it should do it?
 	panic(ContextTerminationError{
@@ -176,6 +182,8 @@ func (m *runtimeContextManager) TerminateContext(format string, args ...interfac
 // *Runtime itself has nothing to check, and its call compiles to nothing.
 
 func (r *Runtime) RequireCPU(cpuAmount uint64) {}
+
+func (r *Runtime) requireOpCPU(c *LuaCont, pc int32) {}
 
 func (r *Runtime) UnusedCPU() uint64 { return 0 }
 

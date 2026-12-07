@@ -31,7 +31,7 @@ func TestUnusedLocalVisibleInCallerFrame(t *testing.T) {
 		}
 		return nil
 	}}
-	r.SetDebugger(dbg, rt.HookFlagLine)
+	r.AddDebugger(dbg, rt.HookFlagLine)
 	if _, err := runChunk(t, r, "@scope.lua", src); err != nil {
 		t.Fatal(err)
 	}

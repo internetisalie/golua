@@ -1,6 +1,9 @@
 package runtime
 
-import "sync/atomic"
+import (
+	"errors"
+	"sync/atomic"
+)
 
 /*
 Debug hooks.  For call/return, it's a bit complicated.  The logic is split
@@ -25,7 +28,8 @@ const (
 	HookFlagReturn                            // return hook
 	HookFlagLine                              // line hook
 	HookFlagCount                             // count hook
-	HookFlagError                             // unhandled error event (for attached Debugger)
+	HookFlagError                             // unhandled error event (Debugger only)
+	HookFlagAbort                             // run loop unwound by a Go panic (Debugger only)
 )
 
 // DebugEvent identifies the kind of VM event delivered to a Debugger.
@@ -36,41 +40,159 @@ const (
 	DebugEventCall
 	DebugEventTailCall
 	DebugEventReturn
+
+	// DebugEventError reports an error that ends a run loop: there is no
+	// pcall for it in the loop (there may be one further out, past Go code
+	// that called Lua).  c is the continuation where the error happened,
+	// line its current line, and Thread.CurrentError returns the error.  An
+	// error that crosses several loops is reported once by each, innermost
+	// first.
 	DebugEventError
+
+	// DebugEventAbort reports a run loop being unwound by a Go panic: the
+	// termination of a runtime context (CPU, memory or time quota, or
+	// KillContext), or a panic in Go code called from Lua.  No message
+	// handler, pcall or error event sees such a panic.  It is delivered
+	// while the panic unwinds, before the loop gives up its continuations: c
+	// is the continuation that was running (the frame abandoned), line its
+	// current line, and Thread.CurrentError returns the cause, a
+	// ContextTerminationError for a terminated context and ErrRunAborted
+	// otherwise (the panic value itself is for the Go code that recovers
+	// it).  Each loop the panic crosses reports it, innermost first, so the
+	// first event after a call from Go is the frame where the panic started.
+	//
+	// A Debugger must not run Lua code, panic or block for long in this
+	// event.  It is not delivered when a coroutine is closed while suspended
+	// (which also unwinds its loop with a panic).
+	DebugEventAbort
 )
 
+// ErrRunAborted is the cause that Thread.CurrentError gives in a
+// DebugEventAbort for a Go panic that is not the termination of a runtime
+// context.
+var ErrRunAborted = errors.New("lua run loop aborted by a Go panic")
+
 // Debugger receives runtime-wide execution events without interfering with
-// per-thread Lua debug.sethook callbacks.
+// per-thread Lua debug.sethook callbacks.  Several can be attached to a
+// Runtime (see Runtime.AddDebugger): each gets the events of its own mask.
+//
+// OnEvent runs on the thread's goroutine, with Debugger events suppressed on
+// all threads of the runtime until it returns.  A non-nil error from a
+// line, call, tail call or return event is raised in the thread as a Lua
+// error (from the other events it is ignored), and the Debuggers attached
+// after this one do not get the event.
 type Debugger interface {
 	OnEvent(t *Thread, c Cont, event DebugEvent, line int32) error
 }
 
-type debuggerHolder struct {
-	d Debugger
+// debuggerEntry is a Debugger attached to a Runtime with its own mask.
+type debuggerEntry struct {
+	d    Debugger
+	mask atomic.Uint32
 }
 
-// SetDebugger attaches or detaches a runtime-wide Debugger and configures the
-// initial event mask.  Passing d == nil detaches the debugger and clears the
-// mask.  Safe to call concurrently from another goroutine.
-func (r *Runtime) SetDebugger(d Debugger, mask DebugHookFlags) {
+// DebuggerHandle is a Debugger attached to a Runtime, returned by
+// Runtime.AddDebugger.  Its methods are safe to call from any goroutine.
+type DebuggerHandle struct {
+	r *Runtime
+	e *debuggerEntry
+}
+
+// AddDebugger attaches d to the runtime, after the Debuggers already
+// attached, with the event mask mask (a combination of HookFlagLine,
+// HookFlagCall, HookFlagReturn, HookFlagError and HookFlagAbort).  An event
+// goes to each attached Debugger whose mask asks for it, in the order they
+// were attached; the others do not see it.  Attaching, detaching and changing
+// masks never disturb the other Debuggers.  Safe to call from any goroutine;
+// a running thread takes the change into account at its next function call,
+// loop jump or Debugger event.
+func (r *Runtime) AddDebugger(d Debugger, mask DebugHookFlags) *DebuggerHandle {
 	if d == nil {
-		r.debugMask.Store(0)
-		r.debugger.Store(nil)
-		return
+		panic("AddDebugger: nil Debugger")
 	}
-	r.debugger.Store(&debuggerHolder{d: d})
-	r.debugMask.Store(uint32(mask))
+	e := &debuggerEntry{d: d}
+	e.mask.Store(uint32(mask))
+	r.debuggersMu.Lock()
+	defer r.debuggersMu.Unlock()
+	old := r.loadDebuggers()
+	list := make([]*debuggerEntry, len(old), len(old)+1)
+	copy(list, old)
+	list = append(list, e)
+	r.debuggers.Store(&list)
+	r.updateDebugMaskLocked()
+	return &DebuggerHandle{r: r, e: e}
 }
 
-// SetDebugMask updates the active Debugger event mask atomically.  If no
-// Debugger is attached, the mask remains 0.  Safe to call concurrently from
-// another goroutine.
-func (r *Runtime) SetDebugMask(mask DebugHookFlags) {
-	if r.debugger.Load() == nil {
-		r.debugMask.Store(0)
+// SetMask changes the event mask of the Debugger.  It does nothing once the
+// Debugger is removed.
+func (h *DebuggerHandle) SetMask(mask DebugHookFlags) {
+	r := h.r
+	r.debuggersMu.Lock()
+	defer r.debuggersMu.Unlock()
+	if !h.attachedLocked() {
 		return
 	}
-	r.debugMask.Store(uint32(mask))
+	h.e.mask.Store(uint32(mask))
+	r.updateDebugMaskLocked()
+}
+
+// Mask returns the event mask of the Debugger (0 once it is removed).
+func (h *DebuggerHandle) Mask() DebugHookFlags {
+	return DebugHookFlags(h.e.mask.Load())
+}
+
+// Remove detaches the Debugger.  A callback on another goroutine that raced
+// with Remove may still run (or finish) just after it returns; none starts
+// later.  Removing twice does nothing.
+func (h *DebuggerHandle) Remove() {
+	r := h.r
+	r.debuggersMu.Lock()
+	defer r.debuggersMu.Unlock()
+	old := r.loadDebuggers()
+	list := make([]*debuggerEntry, 0, len(old))
+	for _, e := range old {
+		if e != h.e {
+			list = append(list, e)
+		}
+	}
+	h.e.mask.Store(0)
+	if len(list) == 0 {
+		r.debuggers.Store(nil)
+	} else {
+		r.debuggers.Store(&list)
+	}
+	r.updateDebugMaskLocked()
+}
+
+func (h *DebuggerHandle) attachedLocked() bool {
+	for _, e := range h.r.loadDebuggers() {
+		if e == h.e {
+			return true
+		}
+	}
+	return false
+}
+
+// loadDebuggers returns the attached Debuggers, a slice that is never
+// modified (it is replaced as a whole).
+func (r *Runtime) loadDebuggers() []*debuggerEntry {
+	if p := r.debuggers.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// updateDebugMaskLocked sets the runtime's masks to the union of those of the
+// attached Debuggers.  debugMask, which the VM tests on its hot paths, only
+// has the bits that the dbgFlags mirror follows, so that Debuggers that only
+// want errors and aborts cost the VM nothing until they happen.
+func (r *Runtime) updateDebugMaskLocked() {
+	var m uint32
+	for _, e := range r.loadDebuggers() {
+		m |= e.mask.Load()
+	}
+	r.debugMask.Store(m & uint32(dbgMirrorFlags))
+	r.debugEventMask.Store(m)
 }
 
 // DebugHooks contains data specifying a debug hooks configuration.
@@ -205,7 +327,8 @@ func (t *Thread) SetInDebugger(v bool) {
 }
 
 // CurrentError returns the unhandled error currently being reported to a
-// Debugger during a DebugEventError callback, or nil outside such a callback.
+// Debugger during a DebugEventError callback, or the cause of the abort during
+// a DebugEventAbort callback, or nil outside such callbacks.
 func (t *Thread) CurrentError() error {
 	if t.dbgFlags&dbgFlagInDebugger == 0 {
 		return nil
@@ -253,18 +376,20 @@ func (t *Thread) loopedBack() bool {
 	return (t.DebugHookFlags|t.dbgFlags)&HookFlagLine != 0
 }
 
-// debuggerWants reports whether the attached Debugger wants event flag f on
-// t now.  It is the exact check that the dbgFlags mirror approximates.
+// debuggerWants reports whether an attached Debugger wants event flag f on t
+// now.  It is the exact check that the dbgFlags mirror approximates.
 func (t *Thread) debuggerWants(f DebugHookFlags) bool {
-	return t.Runtime.debugMask.Load()&uint32(f) != 0 && !t.inDebuggerActive()
+	return t.Runtime.debugEventMask.Load()&uint32(f) != 0 && !t.inDebuggerActive()
 }
 
-func (t *Thread) callDebugger(c Cont, event DebugEvent, line int32) error {
+// callDebugger delivers event to the attached Debuggers whose mask has f, in
+// order, stopping at the first that returns an error.
+func (t *Thread) callDebugger(c Cont, event DebugEvent, f DebugHookFlags, line int32) error {
 	if c == nil || t.inDebuggerActive() {
 		return nil
 	}
-	h := t.Runtime.debugger.Load()
-	if h == nil || h.d == nil {
+	list := t.Runtime.loadDebuggers()
+	if len(list) == 0 {
 		return nil
 	}
 	t.dbgFlags |= dbgFlagInDebugger
@@ -274,10 +399,18 @@ func (t *Thread) callDebugger(c Cont, event DebugEvent, line int32) error {
 		t.noYieldDepth--
 		t.Runtime.inDebuggerDepth.Add(-1)
 		t.dbgFlags &^= dbgFlagInDebugger
-		// The callback may have changed the mask (e.g. to step).
+		// A callback may have changed a mask (e.g. to step).
 		t.syncDebugger()
 	}()
-	return h.d.OnEvent(t, c, event, line)
+	for _, e := range list {
+		if DebugHookFlags(e.mask.Load())&f == 0 {
+			continue
+		}
+		if err := e.d.OnEvent(t, c, event, line); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (t *Thread) triggerLineEvent(c Cont, l int32) error {
@@ -290,7 +423,7 @@ func (t *Thread) triggerLineEvent(c Cont, l int32) error {
 		}
 	}
 	if t.debuggerWants(HookFlagLine) {
-		return t.callDebugger(c, DebugEventLine, l)
+		return t.callDebugger(c, DebugEventLine, HookFlagLine, l)
 	}
 	return nil
 }
@@ -318,7 +451,7 @@ func (t *Thread) triggerCallEventSlow(c Cont, event DebugEvent) error {
 		_ = t.DebugHooks.triggerCall(t, c)
 	}
 	if t.debuggerWants(HookFlagCall) {
-		return t.callDebugger(c, event, 0)
+		return t.callDebugger(c, event, HookFlagCall, 0)
 	}
 	return nil
 }
@@ -334,7 +467,7 @@ func (t *Thread) triggerReturnEvent(c Cont) error {
 func (t *Thread) triggerReturnEventSlow(c Cont) error {
 	_ = t.DebugHooks.triggerReturn(t, c)
 	if t.debuggerWants(HookFlagReturn) {
-		return t.callDebugger(c, DebugEventReturn, 0)
+		return t.callDebugger(c, DebugEventReturn, HookFlagReturn, 0)
 	}
 	return nil
 }
@@ -343,6 +476,30 @@ func (t *Thread) triggerErrorEvent(c Cont, err error) {
 	if !t.debuggerWants(HookFlagError) {
 		return
 	}
+	// After a message handler, c is the continuation that turned the error
+	// into a handled one: report the one where the error happened.
+	if m, ok := c.(*messageHandlerCont); ok {
+		c = m.c
+	}
+	t.reportToDebugger(c, DebugEventError, HookFlagError, err)
+}
+
+// triggerAbortEvent is called by a run loop that a Go panic unwinds, with
+// the continuation that it was running.
+func (t *Thread) triggerAbortEvent(c Cont) {
+	if t.closing || !t.debuggerWants(HookFlagAbort) {
+		return
+	}
+	err := t.Runtime.terminationError()
+	if err == nil {
+		err = ErrRunAborted
+	}
+	t.reportToDebugger(c, DebugEventAbort, HookFlagAbort, err)
+}
+
+// reportToDebugger delivers an error or abort event, with err available to
+// the callbacks as Thread.CurrentError.
+func (t *Thread) reportToDebugger(c Cont, event DebugEvent, f DebugHookFlags, err error) {
 	r := t.Runtime
 	r.debugErrMu.Lock()
 	prev, hadPrev := r.debugErrs[t]
@@ -366,5 +523,5 @@ func (t *Thread) triggerErrorEvent(c Cont, err error) {
 			line = info.CurrentLine
 		}
 	}
-	_ = t.callDebugger(c, DebugEventError, line)
+	_ = t.callDebugger(c, event, f, line)
 }
