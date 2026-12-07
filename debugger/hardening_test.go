@@ -5,6 +5,7 @@ import (
 	"io"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/internetisalie/golua/debugger"
 	"github.com/internetisalie/golua/lib"
@@ -488,5 +489,39 @@ nilEnv()
 	}
 	if err := <-done; err != nil {
 		t.Fatalf("script failed: %v", err)
+	}
+}
+
+// WaitPaused reports a stop only after OnPause has returned, so an embedder
+// that, say, stops its own clocks in OnPause sees them stopped first.
+func TestWaitPausedAfterOnPause(t *testing.T) {
+	var called atomic.Bool
+	hub := debugger.NewHub(debugger.Config{
+		OnPause: func(debugger.PauseInfo) {
+			time.Sleep(50 * time.Millisecond)
+			called.Store(true)
+		},
+	})
+	r := newTestRuntime(t)
+	id := hub.Attach("vm", r)
+	hub.BeginSession(false)
+	defer hub.Done()
+	if err := hub.SetBreakpoint("w.lua", 2); err != nil {
+		t.Fatal(err)
+	}
+	done := runAsync(r, "@w.lua", "local x = 1\nlocal y = x + 1\nreturn y\n")
+	ctx, cancel := waitCtx(t)
+	defer cancel()
+	if _, err := hub.WaitPaused(ctx, id); err != nil {
+		t.Fatalf("WaitPaused: %v", err)
+	}
+	if !called.Load() {
+		t.Fatal("WaitPaused returned before OnPause finished")
+	}
+	if err := hub.Continue(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("run: %v", err)
 	}
 }

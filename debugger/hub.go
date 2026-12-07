@@ -621,20 +621,20 @@ func (h *Hub) WaitPaused(ctx context.Context, id TargetID) (PauseInfo, error) {
 	for {
 		h.mu.Lock()
 		if id != 0 {
-			if tgt, ok := h.targets[id]; ok && tgt.status == StatusPaused && !tgt.resuming {
+			if tgt, ok := h.targets[id]; ok && tgt.status == StatusPaused && !tgt.resuming && !tgt.announcing {
 				info := tgt.pauseInfoLocked()
 				h.mu.Unlock()
 				return info, nil
 			}
 		} else {
-			if tgt := h.targets[h.activeTarget]; tgt != nil && tgt.status == StatusPaused && !tgt.resuming {
+			if tgt := h.targets[h.activeTarget]; tgt != nil && tgt.status == StatusPaused && !tgt.resuming && !tgt.announcing {
 				info := tgt.pauseInfoLocked()
 				h.mu.Unlock()
 				return info, nil
 			}
 			for _, tid := range h.targetOrder {
 				tgt := h.targets[tid]
-				if tgt.status == StatusPaused && !tgt.resuming {
+				if tgt.status == StatusPaused && !tgt.resuming && !tgt.announcing {
 					info := tgt.pauseInfoLocked()
 					h.mu.Unlock()
 					return info, nil
@@ -958,6 +958,9 @@ type target struct {
 	exitRequested     bool
 	detached          bool
 	resuming          bool
+	// announcing is set while a new stop runs OnPause and emits its event,
+	// outside the lock; WaitPaused does not report the stop until both are done.
+	announcing bool
 	resumeGen         uint64
 
 	pausedThread *rt.Thread
@@ -1201,6 +1204,7 @@ func (tgt *target) pause(t *rt.Thread, c rt.Cont, reason StopReason, line int32,
 	tgt.pauseAllSecondary = false
 	tgt.initialPause = false
 	tgt.resuming = false
+	tgt.announcing = true
 	tgt.pausedThread = t
 	tgt.pausedCont = c
 	tgt.pausedFile = file
@@ -1246,6 +1250,10 @@ func (tgt *target) pause(t *rt.Thread, c rt.Cont, reason StopReason, line int32,
 	if emitEvt {
 		h.emitEvent(info)
 	}
+	h.mu.Lock()
+	tgt.announcing = false
+	h.notifyStateLocked()
+	h.mu.Unlock()
 
 	var exitErr error
 	for {

@@ -124,7 +124,8 @@ type Config struct {
 	// OnDetach is called when a debug controller detaches (Done / Close).
 	OnDetach func()
 
-	// OnPause is called when execution transitions from running to paused.
+	// OnPause is called when execution transitions from running to paused,
+	// before WaitPaused reports the stop.
 	OnPause func(PauseInfo)
 	// OnResume is called when execution transitions from paused back to running.
 	OnResume func()
