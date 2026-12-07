@@ -4,10 +4,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/arnodel/golua/ir"
-	"github.com/arnodel/golua/ops"
-	"github.com/arnodel/golua/parsing"
-	"github.com/arnodel/golua/scanner"
+	"github.com/internetisalie/golua/ir"
+	"github.com/internetisalie/golua/ops"
+	"github.com/internetisalie/golua/parsing"
+	"github.com/internetisalie/golua/scanner"
 )
 
 // controlFlow compiles src and renders the main chunk's labels, jumps and

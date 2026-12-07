@@ -6,7 +6,7 @@ import (
 	"math"
 	"strings"
 
-	rt "github.com/arnodel/golua/runtime"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 type packer struct {

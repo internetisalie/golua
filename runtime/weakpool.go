@@ -7,7 +7,7 @@ import (
 	"sync/atomic"
 	"weak"
 
-	"github.com/arnodel/golua/runtime/internal/luagc"
+	"github.com/internetisalie/golua/runtime/internal/luagc"
 )
 
 // WeakPool maintains a set of weak references to values, using Go's

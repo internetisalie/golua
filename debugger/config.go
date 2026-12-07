@@ -3,7 +3,7 @@ package debugger
 import (
 	"errors"
 
-	rt "github.com/arnodel/golua/runtime"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 type debugExitError struct{}

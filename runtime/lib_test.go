@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/arnodel/golua/scanner"
+	"github.com/internetisalie/golua/scanner"
 )
 
 func TestRuntime_CompileAndLoadLuaChunkOrExp(t *testing.T) {

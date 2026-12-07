@@ -4,7 +4,7 @@ import (
 	"io"
 	"testing"
 
-	"github.com/arnodel/golua/code"
+	"github.com/internetisalie/golua/code"
 )
 
 // A table constructor makes its table with capacity for the values and fields

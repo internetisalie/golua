@@ -3,7 +3,7 @@ package stringlib
 import (
 	"bytes"
 
-	rt "github.com/arnodel/golua/runtime"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 func dump(t *rt.Thread, c *rt.GoCont) (rt.Cont, error) {

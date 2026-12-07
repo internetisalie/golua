@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/arnodel/golua/ops"
+	"github.com/internetisalie/golua/ops"
 )
 
 // LowerCells makes a cell register a register holding a box, whose contents

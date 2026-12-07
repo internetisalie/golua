@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"testing"
 
-	"github.com/arnodel/golua/code"
+	"github.com/internetisalie/golua/code"
 )
 
 func TestVerifyCodeLocals(t *testing.T) {

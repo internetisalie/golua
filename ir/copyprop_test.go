@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/arnodel/golua/ops"
+	"github.com/internetisalie/golua/ops"
 )
 
 // A code with the given registers (named locals first, then temporaries) and

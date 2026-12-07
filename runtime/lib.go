@@ -6,13 +6,13 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/arnodel/golua/ast"
-	"github.com/arnodel/golua/astcomp"
-	"github.com/arnodel/golua/code"
-	"github.com/arnodel/golua/ir"
-	"github.com/arnodel/golua/ircomp"
-	"github.com/arnodel/golua/parsing"
-	"github.com/arnodel/golua/scanner"
+	"github.com/internetisalie/golua/ast"
+	"github.com/internetisalie/golua/astcomp"
+	"github.com/internetisalie/golua/code"
+	"github.com/internetisalie/golua/ir"
+	"github.com/internetisalie/golua/ircomp"
+	"github.com/internetisalie/golua/parsing"
+	"github.com/internetisalie/golua/scanner"
 )
 
 // RawGet returns the item in a table for the given key, or nil if t is nil.  It

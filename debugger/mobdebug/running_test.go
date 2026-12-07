@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arnodel/golua/debugger"
-	"github.com/arnodel/golua/debugger/mobdebug"
-	rt "github.com/arnodel/golua/runtime"
+	"github.com/internetisalie/golua/debugger"
+	"github.com/internetisalie/golua/debugger/mobdebug"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 const runningLoopSrc = `local function inc(n)

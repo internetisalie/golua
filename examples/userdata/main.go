@@ -3,11 +3,11 @@ package main
 import (
 	"os"
 
-	"github.com/arnodel/golua/examples/userdata/regexlib"
-	"github.com/arnodel/golua/lib"
-	"github.com/arnodel/golua/lib/base"
-	"github.com/arnodel/golua/lib/packagelib"
-	rt "github.com/arnodel/golua/runtime"
+	"github.com/internetisalie/golua/examples/userdata/regexlib"
+	"github.com/internetisalie/golua/lib"
+	"github.com/internetisalie/golua/lib/base"
+	"github.com/internetisalie/golua/lib/packagelib"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 const code = `

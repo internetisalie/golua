@@ -6,7 +6,7 @@ import (
 	"math"
 	"unsafe"
 
-	"github.com/arnodel/golua/code"
+	"github.com/internetisalie/golua/code"
 )
 
 // LuaCont is a Lua continuation, made from a closure, values for registers and

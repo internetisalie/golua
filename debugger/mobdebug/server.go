@@ -14,8 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/arnodel/golua/debugger"
-	rt "github.com/arnodel/golua/runtime"
+	"github.com/internetisalie/golua/debugger"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 const (

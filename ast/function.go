@@ -1,7 +1,7 @@
 package ast
 
 import (
-	"github.com/arnodel/golua/token"
+	"github.com/internetisalie/golua/token"
 )
 
 // A Function is an expression node representing a function definition, i.e.

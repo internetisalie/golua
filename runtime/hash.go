@@ -27,9 +27,9 @@ import "unsafe"
 // wrapper around internal/runtime/maps.MemHash64 with no //go:linkname of its
 // own - which broke the build with
 //
-//	link: github.com/arnodel/golua/runtime: invalid reference to runtime.memhash64
+//	link: github.com/internetisalie/golua/runtime: invalid reference to runtime.memhash64
 //
-// (https://github.com/arnodel/golua/issues/128). runtime.nilinterhash still
+// (https://github.com/internetisalie/golua/issues/128). runtime.nilinterhash still
 // carries a //go:linkname on its definition and is unaffected.
 //
 // For the scalar case we now hash inline with the MurmurHash3 64-bit finalizer

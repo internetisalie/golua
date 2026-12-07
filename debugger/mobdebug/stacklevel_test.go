@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/arnodel/golua/debugger"
-	rt "github.com/arnodel/golua/runtime"
+	"github.com/internetisalie/golua/debugger"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 // EXEC "-- {stack=N}" must evaluate in the frame STACK lists as [N], Go

@@ -9,7 +9,7 @@ import (
 	"slices"
 	"unsafe"
 
-	"github.com/arnodel/golua/code"
+	"github.com/internetisalie/golua/code"
 )
 
 var marshalPrefix = []byte{6, 0, 4}

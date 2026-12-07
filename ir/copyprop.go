@@ -3,7 +3,7 @@ package ir
 import (
 	"slices"
 
-	"github.com/arnodel/golua/ops"
+	"github.com/internetisalie/golua/ops"
 )
 
 // PropagateCopies removes register copies from a function's code.  The AST

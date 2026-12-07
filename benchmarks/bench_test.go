@@ -12,8 +12,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/arnodel/golua/lib"
-	rt "github.com/arnodel/golua/runtime"
+	"github.com/internetisalie/golua/lib"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 // A benchmark is Lua source that defines a global function run.  Each call of

@@ -5,7 +5,7 @@ import (
 	"encoding/binary"
 	"testing"
 
-	"github.com/arnodel/golua/code"
+	"github.com/internetisalie/golua/code"
 )
 
 // Finding #10 & #11: verify() rejects mismatched lines/ParamNames lengths,

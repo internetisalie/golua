@@ -8,8 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/arnodel/golua/lib"
-	rt "github.com/arnodel/golua/runtime"
+	"github.com/internetisalie/golua/lib"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 // go.import(pkg, true) builds the plugin of pkg again even though there is

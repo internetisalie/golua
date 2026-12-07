@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arnodel/golua/debugger"
-	"github.com/arnodel/golua/debugger/mobdebug"
-	"github.com/arnodel/golua/lib"
-	rt "github.com/arnodel/golua/runtime"
+	"github.com/internetisalie/golua/debugger"
+	"github.com/internetisalie/golua/debugger/mobdebug"
+	"github.com/internetisalie/golua/lib"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 type testClient struct {

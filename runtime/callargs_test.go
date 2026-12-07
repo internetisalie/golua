@@ -4,7 +4,7 @@ import (
 	"io"
 	"testing"
 
-	"github.com/arnodel/golua/code"
+	"github.com/internetisalie/golua/code"
 )
 
 // Calls list their arguments in operand words; the values arrive in order,

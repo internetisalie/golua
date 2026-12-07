@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arnodel/golua/lib"
-	rt "github.com/arnodel/golua/runtime"
-	"github.com/arnodel/golua/safeio"
+	"github.com/internetisalie/golua/lib"
+	rt "github.com/internetisalie/golua/runtime"
+	"github.com/internetisalie/golua/safeio"
 )
 
 type recordedEvent struct {

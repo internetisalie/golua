@@ -8,8 +8,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/arnodel/golua/debugger"
-	rt "github.com/arnodel/golua/runtime"
+	"github.com/internetisalie/golua/debugger"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 var reNumFormat = regexp.MustCompile(`^%[+\-0 #]*([0-9]{1,2})?(\.[0-9]{1,2})?[eEfFgGaA]$`)

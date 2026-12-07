@@ -3,7 +3,7 @@ package ir
 import (
 	"testing"
 
-	"github.com/arnodel/golua/ops"
+	"github.com/internetisalie/golua/ops"
 )
 
 func TestMarkFixed(t *testing.T) {

@@ -4,8 +4,8 @@ import (
 	"io"
 	"sync"
 
-	"github.com/arnodel/golua/code"
-	rt "github.com/arnodel/golua/runtime"
+	"github.com/internetisalie/golua/code"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 const proxyCompliance = rt.ComplyCpuSafe | rt.ComplyMemSafe | rt.ComplyTimeSafe | rt.ComplyIoSafe

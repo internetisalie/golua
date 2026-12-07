@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/arnodel/golua/ops"
+	"github.com/internetisalie/golua/ops"
 )
 
 func lbl(n int) Instruction             { return DeclareLabel{Label: Label(n)} }

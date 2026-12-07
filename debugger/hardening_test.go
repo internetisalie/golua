@@ -6,9 +6,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/arnodel/golua/debugger"
-	"github.com/arnodel/golua/lib"
-	rt "github.com/arnodel/golua/runtime"
+	"github.com/internetisalie/golua/debugger"
+	"github.com/internetisalie/golua/lib"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 // Finding #1 & #2: EXEC with coroutine.yield(), coroutine.close(), and light

@@ -4,8 +4,8 @@ import (
 	"io"
 	"testing"
 
-	"github.com/arnodel/golua/lib"
-	rt "github.com/arnodel/golua/runtime"
+	"github.com/internetisalie/golua/lib"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 // With debug info, a local that is never used after its declaration stays

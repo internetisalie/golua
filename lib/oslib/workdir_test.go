@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/arnodel/golua/lib"
-	rt "github.com/arnodel/golua/runtime"
+	"github.com/internetisalie/golua/lib"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 // The working directory of a context applies to file names and to commands, in

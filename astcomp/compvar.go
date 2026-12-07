@@ -3,8 +3,8 @@ package astcomp
 import (
 	"fmt"
 
-	"github.com/arnodel/golua/ast"
-	"github.com/arnodel/golua/ir"
+	"github.com/internetisalie/golua/ast"
+	"github.com/internetisalie/golua/ir"
 )
 
 type assignFunc func(ir.Register)

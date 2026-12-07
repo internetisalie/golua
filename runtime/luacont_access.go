@@ -2,7 +2,7 @@
 
 package runtime
 
-import "github.com/arnodel/golua/code"
+import "github.com/internetisalie/golua/code"
 
 // The run loop reads and writes registers, and reads the words of a
 // function's code, its constants and its lookup hints, through the accessors

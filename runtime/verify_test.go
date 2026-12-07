@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/arnodel/golua/code"
+	"github.com/internetisalie/golua/code"
 )
 
 // A frame with 2 registers, no upvalues, and 2 constants.

@@ -4,10 +4,10 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/arnodel/golua/ast"
-	"github.com/arnodel/golua/luastrings"
-	"github.com/arnodel/golua/ops"
-	"github.com/arnodel/golua/token"
+	"github.com/internetisalie/golua/ast"
+	"github.com/internetisalie/golua/luastrings"
+	"github.com/internetisalie/golua/ops"
+	"github.com/internetisalie/golua/token"
 )
 
 // Parser can parse lua statements or expressions

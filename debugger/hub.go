@@ -7,7 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	rt "github.com/arnodel/golua/runtime"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 // Hub coordinates debugging across 1..N attached *rt.Runtime VMs.

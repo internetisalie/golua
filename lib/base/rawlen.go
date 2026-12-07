@@ -3,7 +3,7 @@ package base
 import (
 	"errors"
 
-	rt "github.com/arnodel/golua/runtime"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 func rawlen(t *rt.Thread, c *rt.GoCont) (rt.Cont, error) {

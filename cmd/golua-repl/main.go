@@ -8,7 +8,7 @@ import (
 	"log"
 	"os"
 
-	"github.com/arnodel/edit"
+	"github.com/internetisalie/golua/cmd/golua-repl/edit"
 )
 
 //go:embed init.lua

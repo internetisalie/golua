@@ -3,8 +3,8 @@ package coroutine
 import (
 	"fmt"
 
-	"github.com/arnodel/golua/lib/packagelib"
-	rt "github.com/arnodel/golua/runtime"
+	"github.com/internetisalie/golua/lib/packagelib"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 // LibLoader allows loading the coroutine lib

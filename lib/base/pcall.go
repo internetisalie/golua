@@ -1,7 +1,7 @@
 package base
 
 import (
-	rt "github.com/arnodel/golua/runtime"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 // pcall and xpcall hand over to the function they call: no Go code waits for

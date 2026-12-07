@@ -3,7 +3,7 @@ package runtime
 import (
 	"unsafe"
 
-	"github.com/arnodel/golua/runtime/internal/luagc"
+	"github.com/internetisalie/golua/runtime/internal/luagc"
 )
 
 type ResourceReleaser interface {

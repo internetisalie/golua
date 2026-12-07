@@ -3,8 +3,8 @@ package packagelib_test
 import (
 	"testing"
 
-	"github.com/arnodel/golua/lib"
-	"github.com/arnodel/golua/luatesting"
+	"github.com/internetisalie/golua/lib"
+	"github.com/internetisalie/golua/luatesting"
 )
 
 func TestPackageLib(t *testing.T) {

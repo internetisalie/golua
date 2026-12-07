@@ -6,7 +6,7 @@ import (
 	"os"
 	"sync"
 
-	rt "github.com/arnodel/golua/runtime"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 // OutputMode controls MobDebug OUTPUT stream redirection.

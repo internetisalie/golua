@@ -7,10 +7,10 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/arnodel/edit"
-	"github.com/arnodel/golua/lib"
-	"github.com/arnodel/golua/luastrings"
-	"github.com/arnodel/golua/runtime"
+	"github.com/internetisalie/golua/cmd/golua-repl/edit"
+	"github.com/internetisalie/golua/lib"
+	"github.com/internetisalie/golua/luastrings"
+	"github.com/internetisalie/golua/runtime"
 )
 
 type luaLineType uint8

@@ -3,7 +3,7 @@ package runtime
 import (
 	"fmt"
 
-	"github.com/arnodel/golua/code"
+	"github.com/internetisalie/golua/code"
 )
 
 // Register operands are 8 bits wide, so a frame cannot have more registers

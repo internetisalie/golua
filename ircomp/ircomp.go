@@ -1,8 +1,8 @@
 package ircomp
 
 import (
-	"github.com/arnodel/golua/code"
-	"github.com/arnodel/golua/ir"
+	"github.com/internetisalie/golua/code"
+	"github.com/internetisalie/golua/ir"
 )
 
 type ConstantCompiler struct {

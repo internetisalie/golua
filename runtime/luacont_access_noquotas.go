@@ -5,7 +5,7 @@ package runtime
 import (
 	"unsafe"
 
-	"github.com/arnodel/golua/code"
+	"github.com/internetisalie/golua/code"
 )
 
 // The run loop reads and writes registers, and reads the words of a

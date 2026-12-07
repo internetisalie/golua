@@ -1,6 +1,6 @@
 package runtime
 
-import "github.com/arnodel/golua/safeio"
+import "github.com/internetisalie/golua/safeio"
 
 // RuntimeContextDef contains the data necessary to create an new runtime context.
 type RuntimeContextDef struct {

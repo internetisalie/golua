@@ -6,7 +6,7 @@ package runtime
 import (
 	"fmt"
 
-	"github.com/arnodel/golua/safeio"
+	"github.com/internetisalie/golua/safeio"
 )
 
 const QuotasAvailable = false

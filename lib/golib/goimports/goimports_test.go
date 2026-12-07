@@ -97,7 +97,7 @@ func TestInvalidPackagePath(t *testing.T) {
 	if entries, _ := os.ReadDir(filepath.Dir(root)); len(entries) != 0 {
 		t.Errorf("something was written: %v", entries)
 	}
-	for _, pkg := range []string{"fmt", "net/http", "github.com/arnodel/golua/runtime", "gopkg.in/yaml.v3"} {
+	for _, pkg := range []string{"fmt", "net/http", "github.com/internetisalie/golua/runtime", "gopkg.in/yaml.v3"} {
 		if !validPackagePath(pkg) {
 			t.Errorf("%q: expected a valid path", pkg)
 		}

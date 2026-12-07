@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arnodel/golua/debugger"
+	"github.com/internetisalie/golua/debugger"
 )
 
 // A chunk named relative to the parent of BASEDIR ("../lib/x.lua") resolves

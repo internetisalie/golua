@@ -5,7 +5,7 @@ import (
 	"math"
 	"strconv"
 
-	rt "github.com/arnodel/golua/runtime"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 // VarEntry represents a single local variable or upvalue captured from a stack frame.

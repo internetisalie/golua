@@ -1,7 +1,7 @@
 package ast
 
 import (
-	"github.com/arnodel/golua/token"
+	"github.com/internetisalie/golua/token"
 )
 
 // RepeatStat ia a statement expression that represents a repeat / until statement.

@@ -9,9 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/arnodel/golua/code"
-	"github.com/arnodel/golua/lib"
-	rt "github.com/arnodel/golua/runtime"
+	"github.com/internetisalie/golua/code"
+	"github.com/internetisalie/golua/lib"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 func TestLocalsInspectionAndMutation(t *testing.T) {

@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arnodel/golua/lib"
-	rt "github.com/arnodel/golua/runtime"
+	"github.com/internetisalie/golua/lib"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 type testUncatchableErr struct{ msg string }

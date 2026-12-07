@@ -5,7 +5,7 @@ import (
 	"errors"
 	"strings"
 
-	rt "github.com/arnodel/golua/runtime"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 const maxChunkNameLen = 59

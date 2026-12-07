@@ -6,9 +6,9 @@ import (
 	"io/ioutil"
 	"os"
 
-	"github.com/arnodel/golua/lib/packagelib"
-	rt "github.com/arnodel/golua/runtime"
-	"github.com/arnodel/golua/safeio"
+	"github.com/internetisalie/golua/lib/packagelib"
+	rt "github.com/internetisalie/golua/runtime"
+	"github.com/internetisalie/golua/safeio"
 )
 
 var LibLoader = packagelib.Loader{

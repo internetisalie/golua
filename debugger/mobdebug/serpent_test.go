@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	rt "github.com/arnodel/golua/runtime"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 func evalSerpentDump(t *testing.T, code string) rt.Value {

@@ -7,8 +7,8 @@ import (
 	"os"
 	"strings"
 
-	rt "github.com/arnodel/golua/runtime"
-	"github.com/arnodel/golua/safeio"
+	rt "github.com/internetisalie/golua/runtime"
+	"github.com/internetisalie/golua/safeio"
 )
 
 var (

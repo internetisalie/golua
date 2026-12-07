@@ -4,10 +4,10 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/arnodel/golua/ast"
-	"github.com/arnodel/golua/ops"
-	"github.com/arnodel/golua/scanner"
-	"github.com/arnodel/golua/token"
+	"github.com/internetisalie/golua/ast"
+	"github.com/internetisalie/golua/ops"
+	"github.com/internetisalie/golua/scanner"
+	"github.com/internetisalie/golua/token"
 )
 
 type testScanner struct {

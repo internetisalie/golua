@@ -15,14 +15,14 @@ import (
 	"strings"
 	"time"
 
-	"github.com/arnodel/golua/ast"
-	"github.com/arnodel/golua/debugger"
-	"github.com/arnodel/golua/debugger/mobdebug"
-	"github.com/arnodel/golua/lib"
-	"github.com/arnodel/golua/lib/base"
-	"github.com/arnodel/golua/lib/debuglib"
-	"github.com/arnodel/golua/lib/iolib"
-	rt "github.com/arnodel/golua/runtime"
+	"github.com/internetisalie/golua/ast"
+	"github.com/internetisalie/golua/debugger"
+	"github.com/internetisalie/golua/debugger/mobdebug"
+	"github.com/internetisalie/golua/lib"
+	"github.com/internetisalie/golua/lib/base"
+	"github.com/internetisalie/golua/lib/debuglib"
+	"github.com/internetisalie/golua/lib/iolib"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 type luaCmd struct {

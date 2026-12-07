@@ -1,7 +1,7 @@
 package base
 
 import (
-	rt "github.com/arnodel/golua/runtime"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 var noErrorObject = rt.StringValue("<no error object>")

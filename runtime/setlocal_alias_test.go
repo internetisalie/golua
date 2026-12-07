@@ -4,8 +4,8 @@ import (
 	"io"
 	"testing"
 
-	"github.com/arnodel/golua/lib"
-	rt "github.com/arnodel/golua/runtime"
+	"github.com/internetisalie/golua/lib"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 // setlocalAliasSrc holds the two cases where an optimised local shares its

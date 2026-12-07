@@ -8,10 +8,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/arnodel/golua/lib/packagelib"
-	rt "github.com/arnodel/golua/runtime"
-	"github.com/arnodel/golua/safeio"
 	"github.com/arnodel/strftime"
+	"github.com/internetisalie/golua/lib/packagelib"
+	rt "github.com/internetisalie/golua/runtime"
+	"github.com/internetisalie/golua/safeio"
 )
 
 // LibLoader can load the os lib.

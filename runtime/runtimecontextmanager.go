@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/arnodel/golua/safeio"
+	"github.com/internetisalie/golua/safeio"
 )
 
 const QuotasAvailable = true

@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/arnodel/golua/ir"
-	"github.com/arnodel/golua/ops"
+	"github.com/internetisalie/golua/ir"
+	"github.com/internetisalie/golua/ops"
 )
 
 type (

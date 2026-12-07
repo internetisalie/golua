@@ -33,7 +33,7 @@ library is mostly implemented.
 To install, run:
 
 ```sh
-$ go get github.com/arnodel/golua
+$ go get github.com/internetisalie/golua
 ```
 
 To run interactively (in a repl):
@@ -228,11 +228,11 @@ with the module:
 
 ```sh
 # use golua's profile for your program
-cat "$(go list -m -f '{{.Dir}}' github.com/arnodel/golua)/default.pgo" > default.pgo
+cat "$(go list -m -f '{{.Dir}}' github.com/internetisalie/golua)/default.pgo" > default.pgo
 
 # or, if you have a profile of your own program, merge the two
 go tool pprof -proto mine.pprof \
-    "$(go list -m -f '{{.Dir}}' github.com/arnodel/golua)/default.pgo" > default.pgo
+    "$(go list -m -f '{{.Dir}}' github.com/internetisalie/golua)/default.pgo" > default.pgo
 ```
 
 Put `default.pgo` in the directory of your `main` package, or give its path to

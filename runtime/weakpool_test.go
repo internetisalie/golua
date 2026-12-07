@@ -4,7 +4,7 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/arnodel/golua/runtime/internal/luagc"
+	"github.com/internetisalie/golua/runtime/internal/luagc"
 )
 
 // simulateGC simulates the Go GC collecting the given entries by directly

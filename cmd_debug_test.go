@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	rt "github.com/arnodel/golua/runtime"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 var (

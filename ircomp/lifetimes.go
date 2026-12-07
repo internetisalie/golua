@@ -4,7 +4,7 @@ import (
 	"math"
 	"slices"
 
-	"github.com/arnodel/golua/ir"
+	"github.com/internetisalie/golua/ir"
 )
 
 // computeLifetimes gives the code generator the lifetime of every register of

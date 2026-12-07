@@ -6,8 +6,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/arnodel/golua/lib"
-	rt "github.com/arnodel/golua/runtime"
+	"github.com/internetisalie/golua/lib"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 // TestConcurrentRuntimes creates and runs runtimes in parallel. Loading the

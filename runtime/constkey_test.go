@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/arnodel/golua/code"
+	"github.com/internetisalie/golua/code"
 )
 
 // compileMain compiles src and returns the opcodes of its main chunk.

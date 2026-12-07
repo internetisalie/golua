@@ -14,14 +14,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/arnodel/golua/ast"
-	"github.com/arnodel/golua/debugger"
-	"github.com/arnodel/golua/debugger/mobdebug"
-	"github.com/arnodel/golua/lib"
-	"github.com/arnodel/golua/ops"
-	"github.com/arnodel/golua/parsing"
-	rt "github.com/arnodel/golua/runtime"
-	"github.com/arnodel/golua/scanner"
+	"github.com/internetisalie/golua/ast"
+	"github.com/internetisalie/golua/debugger"
+	"github.com/internetisalie/golua/debugger/mobdebug"
+	"github.com/internetisalie/golua/lib"
+	"github.com/internetisalie/golua/ops"
+	"github.com/internetisalie/golua/parsing"
+	rt "github.com/internetisalie/golua/runtime"
+	"github.com/internetisalie/golua/scanner"
 )
 
 func findPUCLua(t *testing.T) string {

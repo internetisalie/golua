@@ -3,8 +3,8 @@ package runtime_test
 import (
 	"testing"
 
-	"github.com/arnodel/golua/lib"
-	rt "github.com/arnodel/golua/runtime"
+	"github.com/internetisalie/golua/lib"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 // A coroutine has no goroutine until it needs one.  The Lua function light

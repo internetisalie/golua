@@ -6,9 +6,9 @@ import (
 	"math"
 	"slices"
 
-	"github.com/arnodel/golua/code"
-	"github.com/arnodel/golua/ir"
-	"github.com/arnodel/golua/ops"
+	"github.com/internetisalie/golua/code"
+	"github.com/internetisalie/golua/ir"
+	"github.com/internetisalie/golua/ops"
 )
 
 type instrCompiler struct {

@@ -5,7 +5,7 @@ import (
 	"runtime"
 	"runtime/debug"
 
-	rt "github.com/arnodel/golua/runtime"
+	rt "github.com/internetisalie/golua/runtime"
 )
 
 var gcPercent int

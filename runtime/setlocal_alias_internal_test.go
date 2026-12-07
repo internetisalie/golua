@@ -1,8 +1,8 @@
 package runtime
 
 import (
-	"github.com/arnodel/golua/astcomp"
-	"github.com/arnodel/golua/ir"
+	"github.com/internetisalie/golua/astcomp"
+	"github.com/internetisalie/golua/ir"
 )
 
 // CompileWithLocalsAndCopyPropagation compiles src keeping local variable
