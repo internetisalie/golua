@@ -365,6 +365,11 @@ func TestServerBoundedEvalRunaway(t *testing.T) {
 	}
 	client := newTestClient(t, conn)
 	defer client.close()
+	// Start the VMs only once the session has begun, so they stop at their
+	// entry pause instead of running to the end before the client is in.
+	if err := srv.WaitForClient(t.Context()); err != nil {
+		t.Fatalf("WaitForClient: %v", err)
+	}
 
 	clos, err := r.CompileAndLoadLuaChunk("@main.lua", []byte("x = 1\ny = 2\n"), rt.TableValue(r.GlobalEnv()))
 	if err != nil {
@@ -505,6 +510,11 @@ func TestServerMultiVMHelloThreadsThread(t *testing.T) {
 	}
 	client := newTestClient(t, conn)
 	defer client.close()
+	// Start the VMs only once the session has begun, so they stop at their
+	// entry pause instead of running to the end before the client is in.
+	if err := srv.WaitForClient(t.Context()); err != nil {
+		t.Fatalf("WaitForClient: %v", err)
+	}
 
 	rA.GlobalEnv().Set(rt.StringValue("who"), rt.StringValue("botA"))
 	rB.GlobalEnv().Set(rt.StringValue("who"), rt.StringValue("botB"))
