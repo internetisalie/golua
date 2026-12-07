@@ -91,6 +91,28 @@ func TestLowerCells(t *testing.T) {
 		Receive{Dst: []Register{3, 4}}, newbox(1), newbox(2), store(1, 3), store(2, 4),
 		MkClosure{Dst: 0, Code: 0, Upvalues: []Register{1, 2}})
 
+	// A cell written on both branches of a conditional, as by "local p = t
+	// and t.pos or nil": the box is made before the branches, at the end of
+	// the block that dominates both writes, not at the first write in the
+	// code, which the jump skips.
+	branches := cell(
+		JumpIf{Cond: 1, Label: 0, Not: true},
+		move(0, 1),
+		Jump{Label: 1},
+		DeclareLabel{Label: 0},
+		LoadConst{Dst: 0, Kidx: 0},
+		DeclareLabel{Label: 1},
+		MkClosure{Dst: 1, Code: 0, Upvalues: []Register{0}})
+	check(t, "branches", LowerCells(branches),
+		newbox(0),
+		JumpIf{Cond: 1, Label: 0, Not: true},
+		store(0, 1),
+		Jump{Label: 1},
+		DeclareLabel{Label: 0},
+		LoadConst{Dst: 2, Kidx: 0}, store(0, 2),
+		DeclareLabel{Label: 1},
+		MkClosure{Dst: 1, Code: 0, Upvalues: []Register{0}})
+
 	// Not when only a nested closure captures it.
 	captured := testCode(0, 2, []Register{0}, MkClosure{Dst: 1, Code: 0, Upvalues: []Register{0}})
 	captured.UpvalueDests = []Register{0}

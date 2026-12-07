@@ -92,14 +92,24 @@ func lowerCells(c Code, cache bool) Code {
 	for afterParams < len(c.Instructions) && receives(c.Instructions[afterParams]) {
 		afterParams++
 	}
-	boxed := map[Register]bool{}
+	//
+	// The first mention in the code need not run before the others: a local
+	// whose initialiser branches ("local p = t and t.pos or nil") is written
+	// on each branch, and the first of those writes is skipped when the
+	// other is taken.  So the box goes before the first mention in the
+	// block that dominates all the mentions (boxSites), or at the end of
+	// that block when it mentions the cell nowhere.
+	first, atEnd := boxSites(c.Instructions, func(r Register) bool { return isCell(r) && !upvalue[r] })
+	for r, pos := range atEnd {
+		e.InsertBefore(pos, NewBox{Dst: r})
+	}
 	for i, instr := range c.Instructions {
 		writes := instr.Writes()
 		for _, r := range slices.Concat(writes, instr.Reads()) {
-			if !isCell(r) || upvalue[r] || boxed[r] {
+			if at, ok := first[r]; !ok || at != i {
 				continue
 			}
-			boxed[r] = true
+			delete(first, r)
 			switch {
 			case !slices.Contains(writes, r) || receives(instr) && i < afterParams:
 				e.InsertBefore(afterParams, NewBox{Dst: r})
@@ -241,6 +251,90 @@ func lowerCells(c Code, cache bool) Code {
 		}
 	}
 	return e.Apply(c)
+}
+
+// boxSites says where the box of each own cell (a register own says yes
+// to) is made, so that it is made before any mention of the cell runs.
+// For a cell all of whose mentions come after its first one, as for most
+// locals, first maps it to that first mention.  Otherwise the box goes in
+// the nearest block that dominates every block mentioning the cell: first
+// maps the cell to its first mention in that block if there is one, and
+// atEnd maps it to the end of the block, before the jump that ends it, if
+// there is none.  Being in the scope of the local, that block is inside
+// any loop the local is declared in, so the box is still a new one each
+// time round.
+func boxSites(instrs []Instruction, own func(Register) bool) (first, atEnd map[Register]int) {
+	first = map[Register]int{}
+	mentions := map[Register][]int{}
+	var order []Register
+	for i, instr := range instrs {
+		for _, r := range slices.Concat(instr.Writes(), instr.Reads()) {
+			if !own(r) {
+				continue
+			}
+			ms := mentions[r]
+			if len(ms) == 0 {
+				order = append(order, r)
+			}
+			if len(ms) == 0 || ms[len(ms)-1] != i {
+				mentions[r] = append(ms, i)
+			}
+		}
+	}
+	if len(order) == 0 {
+		return first, nil
+	}
+	var g *Graph
+	var blockOf []int
+	for _, r := range order {
+		ms := mentions[r]
+		first[r] = ms[0]
+		if len(ms) == 1 {
+			continue
+		}
+		if g == nil {
+			g = NewGraph(instrs)
+			blockOf = make([]int, len(instrs))
+			for b, blk := range g.Blocks {
+				for i := blk.Start; i < blk.End; i++ {
+					blockOf[i] = b
+				}
+			}
+		}
+		// The nearest common dominator of the reachable mentions' blocks.
+		dom := -1
+		for _, i := range ms {
+			b := blockOf[i]
+			if !g.Reachable(b) {
+				continue
+			}
+			if dom < 0 {
+				dom = b
+			}
+			for !g.Dominates(dom, b) {
+				dom = g.Idom[dom]
+			}
+		}
+		if dom < 0 || dom == blockOf[ms[0]] {
+			continue
+		}
+		blk := g.Blocks[dom]
+		if j := slices.IndexFunc(ms, func(i int) bool { return blockOf[i] == dom }); j >= 0 {
+			first[r] = ms[j]
+			continue
+		}
+		delete(first, r)
+		if atEnd == nil {
+			atEnd = map[Register]int{}
+		}
+		atEnd[r] = blk.End
+		if blk.End > blk.Start {
+			if _, jumps, next := controlFlow(instrs[blk.End-1]); jumps || !next {
+				atEnd[r] = blk.End - 1
+			}
+		}
+	}
+	return first, atEnd
 }
 
 func mv(dst, src Register) Instruction { return Transform{Op: ops.OpId, Dst: dst, Src: src} }
