@@ -156,6 +156,11 @@ func gmatch(t *rt.Thread, c *rt.GoCont) (rt.Cont, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A '^' at the start of a gmatch pattern is not an anchor, it matches
+	// itself (as in PUC Lua).
+	if strings.HasPrefix(ptn, "^") {
+		ptn = "%" + ptn
+	}
 	pat, ptnErr := pattern.New(string(ptn))
 	if ptnErr != nil {
 		return nil, ptnErr
@@ -323,8 +328,9 @@ func gsub(t *rt.Thread, c *rt.GoCont) (rt.Cont, error) {
 	// copying the string until one substitution has actually taken place.  This
 	// is achieved by keeping the variable sj the same until bytes are written
 	// in the string builder.
+	anchored := pat.Anchored()
 	for ; matchCount != n; matchCount++ {
-		captures, usedCPU := pat.Match(string(s), si, t.UnusedCPU())
+		captures, usedCPU := pat.MatchFromStart(string(s), si, t.UnusedCPU())
 		t.RequireCPU(usedCPU)
 		if len(captures) == 0 {
 			break
@@ -351,11 +357,17 @@ func gsub(t *rt.Thread, c *rt.GoCont) (rt.Cont, error) {
 		} else {
 			si = end
 		}
+		if anchored {
+			// An anchored pattern is tried once, at the start of the subject.
+			matchCount++
+			break
+		}
 	}
 	var res rt.Value
 	switch {
-	case sb.Len() == 0:
-		// We return the input string to save an allocation.
+	case sj == 0 && sb.Len() == 0:
+		// No substitution was made.  We return the input string to save an
+		// allocation.
 		res = c.Arg(0)
 	case sj < len(s):
 		t.RequireBytes(len(s) - sj)
