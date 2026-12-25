@@ -1,11 +1,12 @@
 # Cancellable Lua workers for plugin hosts
 
-**Design proposal.** A Go host should be able to cancel a plugin with one
-job handle, whether Lua is waiting for a service or computing a result.
-The interpreter observes cancellation while running Lua. An optional
-`worker` package runs each invocation in a fresh runtime and wakes the host
-when a result is ready. The host keeps ownership of its services, callbacks
-and event loop. The APIs below are proposed additions to this fork.
+Use `Thread.CallWithContext` to interrupt Lua in an existing runtime.
+Use [`worker`](../worker) to run a text module in a fresh runtime with
+bounded input and output. `Executor.Run` waits for a single invocation;
+`Executor.Queue` runs calls serially and wakes the host when results are
+ready. See the [runnable examples](../worker/example_test.go). The host
+owns its services, callbacks and event loop. The Agent and Desktop examples
+below describe how a host can integrate these APIs.
 
 ## Start with an agent tool call
 
@@ -16,12 +17,12 @@ ranking, or after it finishes but before the agent accepts the result.
 ```text
   Agent: resolve plugin, bind permitted services, reserve tool budget
        │
-       ├── submit(source, copied input) ──► scheduler ──► fresh Lua runtime
+       ├── host scheduler ──► Run(ctx, call) ──────────► fresh Lua runtime
        │                                                        │
-       ├── job.Cancel() ──► execution context ──┬──► Go service call
+       ├── cancel() ──► execution context ──────┬──► Go service call
        │                                       └──► Lua execution checkpoint
        │
-       └── claim result ◄── wake owner ◄── copied outcome after runtime closes
+       └── claim result ◄── Run returns a copied outcome after runtime closes
                     │
                     └── record tool outcome and resume the turn if still current
 ```
@@ -49,9 +50,8 @@ need no cancellation checks in Lua.
 
 ## Interpreter support
 
-Make cancellation useful to embedders independently of the queue. Add a
-method alongside `Thread.CallContext`, preserving its existing signature
-and the layout of `RuntimeContextDef`:
+`Thread.CallContext` and `RuntimeContextDef` remain available unchanged.
+For cancellation, pass a non-nil Go context to the additional method:
 
 ```go
 func (t *Thread) CallWithContext(
@@ -64,35 +64,32 @@ thread executing Lua touches the runtime. Calling `SetStopLevel(HardStop)`
 on a different goroutine would mutate live interpreter state and could
 raise the termination panic on the caller's stack.
 
-- Reject an already cancelled context before invoking `f`. Check again
-  before entering and after returning from a Go binding, on resumption
-  and before accepting a successful return.
-- Check the signal at the opcode checkpoint used for [quotas](../quotas.md).
-  Start with a countdown of 10,000 instructions, following the existing
-  time check cadence. Keep this countdown independent of quota counters:
-  it must work without limits, while accounting is suspended and across
-  nested calls. Save the program counter before terminating so a debugger
-  sees the interrupted instruction. Preserve the fast path for ordinary
-  calls with no tracking.
+- The runtime rejects an already cancelled context before invoking `f`.
+  It checks again before entering and after returning from a Go binding,
+  on resumption and during teardown, even after an ordinary error.
+- The opcode checkpoint used for [quotas](../quotas.md) checks the signal
+  every 10,000 instructions. The countdown is independent of quotas and
+  continues without limits, while accounting is suspended and across nested
+  calls. A debugger sees the interrupted instruction.
 - Nested calls inherit the outer cancellation signal. A child can add an
-  earlier deadline. Check at entry and exit so repeated short calls cannot
-  postpone cancellation by restarting the counter. A cancelled parent
-  must unwind to its own boundary even if an inner call catches a quota
-  termination. A child-only cancellation leaves its parent usable.
-- Use the hard termination path on the executing thread. Preserve
-  `StatusKilled` and the value form of `ContextTerminationError`; add an
-  `Unwrap` method so `errors.Is` can
+  earlier deadline. Entry and exit checks keep repeated short calls from
+  postponing cancellation. A cancelled parent unwinds to its own boundary
+  even if an inner call catches a quota termination. A child-only
+  cancellation leaves its parent usable.
+- The executing thread terminates with `StatusKilled`. The value
+  `ContextTerminationError` unwraps to `ctx.Err()` so `errors.Is` can
   distinguish `context.Canceled` and `context.DeadlineExceeded` from a
-  resource limit. Preserve a quota failure already raised. A Lua `pcall`,
+  resource limit. A quota failure already raised takes precedence. A Lua `pcall`,
   `xpcall` or coroutine resume cannot turn cancellation into success.
-- Restore parent accounting and release Go resources on every exit.
-  On termination, discard pending Lua close handlers. Isolate finalizers
-  so they cannot run later in the parent. Host resources need Go cleanup
-  independent of Lua. A paused debugger must observe the signal or resume
-  before execution can unwind.
-- In a `noquotas` build, reject worker construction and requests for
-  interpreter cancellation with an explicit unsupported error before
-  running plugin code. Keep existing embedding APIs working as today.
+- Each call isolates finalizers and restores parent accounting on exit.
+  Termination discards pending Lua close handlers and remaining Lua
+  finalizers. Host resources need Go cleanup independent of Lua.
+  A paused debugger must observe the signal or resume before execution
+  can unwind. Changing a userdata metatable in an isolated child keeps Go
+  resource cleanup in the pool that first registered it.
+- In a `noquotas` build, `worker.New` and `CallWithContext` return
+  `runtime.ErrContextUnsupported` before running plugin code. The call
+  takes ownership of `def.FSAccess` even on rejection or pre-cancellation.
 
 An arbitrary Go function can still block. Each binding must pass the
 context to its dependencies and check it during long computations.
@@ -101,52 +98,74 @@ check cancellation between phases. Do not promise a wall-clock bound for
 code that never reaches a checkpoint. A host requiring forced termination
 of such code needs a separate process.
 
-There is a specific coroutine issue to resolve first. `Thread.runLight`
-discards pending close handlers on a panic. `Thread.end` currently calls
-`cleanupCloseStack` even when forwarding a termination. A looping `__close`
-could keep the resumer waiting forever. Both paths must forward termination
-exactly once, including when cancellation arrives during normal cleanup.
+During cancellable execution a coroutine cannot yield across a runtime
+context it pushed: the resumer would inherit the suspended context. Both
+coroutine engines forward termination and host panics to the resumer. A
+`CallWithContext` owns the goroutine stacks started in its scope. It
+unwinds suspended stacks at exit, even after success, running Go defers
+and skipping Lua cleanup. Keep such coroutines within the call. The worker
+environment omits the coroutine library.
 
 ## Worker contract
 
-The proposed `worker` package imports the runtime. The runtime has no
-dependency on queues, plugins or host frameworks. Separate running one
-invocation from scheduling it. A host with its own bounded scheduler can
-call `Run` directly. An event-driven host can use a serial queue built on
+The `worker` package imports the runtime. The runtime has no
+dependency on queues, plugins or host frameworks. A host with its own
+bounded scheduler can call `Run` directly. An event-driven host can use a serial queue built on
 the same executor. The host limits total concurrency across instances.
 
 ```go
-// Sketch of the host-facing API.
 func New(cfg Config) (*Executor, error)
 func (e *Executor) Run(ctx context.Context, call Call) (Value, error)
 func (e *Executor) Queue(capacity int) (*Queue, error)
 func (q *Queue) Submit(ctx context.Context, call Call) (*Job, error)
 func (j *Job) Cancel()
+func (j *Job) ID() string
 func (q *Queue) Ready() <-chan struct{}
 func (q *Queue) Next() (Outcome, bool)
 func (q *Queue) Close()
 func (q *Queue) Wait(ctx context.Context) error
 ```
 
-`Config` supplies execution budgets, transfer limits and a
-trusted function that installs permitted bindings in a new runtime.
-`Call` carries an opaque host ID, a diagnostic name, bounded Lua source
-and plain input. The host resolves the source and freezes the binding
-selection before submission. Authorize each service call at use time so
+Zero fields in `Config` select finite defaults: 2,000,000 CPU units, 16 MiB
+of runtime memory accounting, 15 seconds of execution time, 64 KiB of
+source, and separate 64 KiB input and output budgets with a nesting depth
+of 32. The memory figure is interpreter accounting; Go allocations and
+compiler working memory can exceed it. `Install(ctx, r)` runs inside the
+execution budget. The environment starts empty, even of base functions.
+Install only the bindings each plugin needs. Each Go function must declare
+CPU, memory, time and I/O compliance. These are promises by trusted code.
+Bound service responses before buffering and propagate `ctx` to services.
+
+`Call` carries an opaque host ID and a diagnostic name (each up to 1,024
+bytes), bounded Lua source and plain input. The host resolves the source
+and freezes the binding selection before submission. Authorize each
+service call at use time so
 revocation takes effect during execution. No ambient filesystem, network,
 package search path or dynamic Go imports. Load text only. The chunk
-returns a function taking one value and returning one value.
+must return a function as its first result. The executor passes exactly
+one argument, even for nil. It copies only the first return value; a
+function returning no values produces nil.
 
 Copy source and input before `Submit` returns. Reject invalid data or a
 full queue synchronously, without creating a job. Copy the result before
-closing the runtime. Allow nil, booleans, integers, finite floats, strings,
-dense lists and string-keyed records. Charge keys and entries as well as
-string bytes, with separate input and output budgets and a depth bound.
+closing the runtime. The supported Go values are top-level `nil`, `bool`,
+`int64`, finite `float64`, `string`, `[]any` and `map[string]any`. Lua
+strings and keys preserve arbitrary bytes. Nested nil would remove a Lua
+entry and is rejected. An empty Lua table returns as a record, including
+when it started as an empty list. Each copy costs 32 bytes per value,
+including the root, plus the length of strings and keys.
 Reject cycles, sparse or mixed tables, metatables, functions, threads and
 userdata. Copy repeated subtrees by value and charge each copy. No Lua
 object or closure crosses the runtime boundary. Contain a binding panic
 at the invocation boundary, release resources, report a host failure and
-discard the runtime. Never reuse a failed runtime for the next call.
+discard the runtime. Errors are detached from the runtime. Use `errors.Is`
+with `ErrInput`, `ErrOutput`, `ErrCompile`, `ErrLua`, `ErrQuota`, `ErrHost`
+or `ErrTimeout`. `ErrConfig` reports invalid configuration. A binding
+must never retain Lua values, and its resource releasers must not panic.
+`Run` executes on the calling goroutine, so bindings must not call
+`runtime.Goexit`. A queue joins a separate invocation goroutine for each
+job. If that goroutine exits early, the queue reports `ErrHost` and can
+process the next job.
 
 ### Cancellation and delivery
 
@@ -162,18 +181,23 @@ under the same lock. Never call host code while holding it.
 | Claimed | The owner already has the outcome. Further cancellation has no effect. |
 
 The submission context includes time in the queue. Derive the execution
-timeout when work starts. Check the submission context when claiming a
-result, independently of the execution context released during cleanup.
+timeout when work starts. `Next` checks the submission context when claiming
+a result, independently of the execution context released during cleanup.
+Explicit cancellation or shutdown wins over a submission deadline. Either
+replaces an unclaimed outcome, including an execution error.
 An internal timeout applies to execution only. Report it separately from
 explicit cancellation, a Lua error, invalid output or an exhausted quota.
 
-`Ready` is a coalesced wake signal. On wake the owner calls `Next` until
-empty. Each outcome identifies the original job and contains a copied
+`Ready` is a coalesced wake signal. The owner can process a bounded batch
+so callbacks posting more work cannot monopolize the loop. `Next` rearms
+the wake if ready results remain. `Ready` never closes. Each outcome
+identifies the original `*Job` and contains a copied
 value or a classified failure. A single owner can claim each job once.
 Count queued, running and unclaimed jobs against capacity. The worker
 can start the next job while the owner is busy, without waiting for a
 callback or an unbuffered send.
 
+`Submit` returns `ErrFull` at capacity and `ErrClosed` after shutdown.
 `Close` stops admission and cancels all unclaimed work. The owner can
 still drain outcomes. `Wait` waits for worker teardown independently of
 delivery. A wait timeout leaves the worker responsible for cleanup; it
@@ -192,7 +216,8 @@ owns the concurrency limit and each invocation's cancellation handle.
 2. Call `Run` under that context. The adapter waits for its own invocation
    without holding the toolset lock or waiting for unrelated results.
    Bindings use the host's normal serialization for workspace writes.
-3. The adapter rechecks the invocation before publishing a result.
+3. Serialize the final claim with stop and unload. The adapter rechecks
+   the invocation before publishing a result.
    Only the host records the terminal tool event and returns the result
    to the agent. Stop or unload records cancellation once and discards
    late replies. Drain active work before capturing final workspace state
@@ -203,8 +228,7 @@ Cancellation cannot undo an external write. Never replay a call solely
 because its result was lost. Work surviving a turn needs a separately
 defined lifetime.
 
-**Desktop.** Use a serial queue per extension. Keep the prototype's Lua
-interface:
+**Desktop.** Use a serial queue per extension behind this Lua interface:
 
 ```lua
 local cancel, err = loom.job("jobs.refresh", input, function(result, err)
@@ -213,16 +237,17 @@ end)
 ```
 
 The returned function calls `Job.Cancel`. Keep the callback in the owning
-runtime. On wake, drain outcomes there, suppress cancelled or stale ones,
-and post the rebuilt panel to the native window. Selection, navigation,
-HTTP policy and UI callbacks belong to Desktop. Its prototype allows eight
+runtime. On wake, process pending events before a bounded batch of results,
+suppress cancelled or stale ones, and post the rebuilt panel to the native
+window. Close on every exit, including load failure, and wait for teardown
+before starting the replacement generation. Selection, navigation,
+HTTP policy and UI callbacks belong to Desktop. Its adapter allows eight
 outstanding jobs and a 15-second execution timeout; other hosts choose
 their own limits.
 
 ## How to verify it
 
-Land interpreter cancellation first, then the optional worker package,
-then the host adapters. Check each boundary independently:
+Check each boundary independently:
 
 - Synchronize on entry to a pure Lua loop, cancel from another goroutine
   and prove the cause is cancellation before a fallback CPU limit. Repeat

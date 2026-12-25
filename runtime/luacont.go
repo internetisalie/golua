@@ -13,6 +13,7 @@ import (
 // some state.
 type LuaCont struct {
 	*Closure
+	budget         continuationBudget
 	registers      []Value
 	pc             int32
 	lastLine       int32
@@ -48,6 +49,7 @@ func NewLuaCont(t *Thread, clos *Closure, next Cont) *LuaCont {
 	// is a new one: only the fields that aren't need setting.  Assigning a
 	// whole LuaCont would write every field again.
 	cont.Closure = clos
+	cont.budget = t.continuationBudget()
 	cont.registers = registers
 	cont.closeStackBase = t.closeStack.size()
 	return cont
@@ -55,9 +57,8 @@ func NewLuaCont(t *Thread, clos *Closure, next Cont) *LuaCont {
 
 func (c *LuaCont) release(r *Runtime) {
 	r.regPool.releaseIn(int(c.regClass), int(c.regSize), c.registers)
-	r.ReleaseArrSize(unsafe.Sizeof(Value{}), int(c.RegCount))
+	c.budget.release(r, unsafe.Sizeof(LuaCont{})+uintptr(c.RegCount)*unsafe.Sizeof(Value{}))
 	r.luaContPool.release(c)
-	r.ReleaseSize(unsafe.Sizeof(LuaCont{}))
 }
 
 // Push implements Cont.Push.

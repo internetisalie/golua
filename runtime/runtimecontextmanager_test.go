@@ -275,3 +275,25 @@ func Test_runtimeContextManager_PopContext_chargesOwnLimit(t *testing.T) {
 		t.Errorf("used CPU = %d, want 101", used)
 	}
 }
+
+func TestPopCPUFailureChargesMemoryThroughParent(t *testing.T) {
+	var m runtimeContextManager
+	m.initRoot()
+	m.PushContext(RuntimeContextDef{HardLimits: RuntimeResources{Cpu: 1000, Memory: 10000}})
+	m.RequireMem(11)
+	m.PushContext(RuntimeContextDef{HardLimits: RuntimeResources{Cpu: 100}})
+	m.RequireMem(17)
+	m.PushContext(RuntimeContextDef{})
+	m.RequireMem(500)
+	if terminationOf(func() { m.RequireCPU(100) }) == nil || terminationOf(func() { m.PopContext() }) == nil {
+		t.Fatal("expected both child and parent to exhaust their CPU budgets")
+	}
+	if used := m.UsedResources(); used.Memory != 517 || used.Cpu != 100 {
+		t.Errorf("killed parent charged %+v, want 517 memory and 100 CPU", used)
+	}
+	m.PopContext()
+	if used := m.UsedResources(); m.Status() != StatusLive || used.Memory != 528 || used.Cpu != 100 {
+		t.Fatalf("grandparent status %v, charged %+v, want live with 528 memory and 100 CPU", m.Status(), used)
+	}
+	m.PopContext()
+}

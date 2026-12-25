@@ -25,6 +25,7 @@ type runtimeContextManager struct {
 	hardLimits    RuntimeResources
 	softLimits    RuntimeResources
 	usedResources RuntimeResources
+	budget        continuationBudget
 
 	requiredFlags ComplianceFlags
 
@@ -42,6 +43,7 @@ type runtimeContextManager struct {
 	startCont Cont
 
 	trackCpu         bool
+	trackOps         bool // CPU accounting or a cancellation checkpoint
 	trackMem         bool
 	trackTime        bool
 	suspendDepth     int
@@ -52,6 +54,7 @@ type runtimeContextManager struct {
 	stopLevel        StopLevel
 	startTime        uint64
 	nextCpuThreshold uint64
+	cancelScope      *cancellationScope
 
 	weakRefPool *WeakPool
 	gcPolicy    GCPolicy
@@ -123,7 +126,18 @@ func (m *runtimeContextManager) RuntimeContext() RuntimeContext {
 }
 
 func (m *runtimeContextManager) PushContext(ctx RuntimeContextDef) {
+	if ctx.FSAccess != nil && ctx.FSAccess.Parent() != m.fsAccess {
+		panic("RuntimeContextDef.FSAccess must be derived from the current context's FSAccess")
+	}
 	if m.trackTime {
+		// The parent can expire before the child takes ownership.
+		if ctx.FSAccess != nil {
+			defer func() {
+				if m.fsAccess != ctx.FSAccess {
+					_ = ctx.FSAccess.Close()
+				}
+			}()
+		}
 		m.updateTimeUsed()
 	}
 	parent := *m
@@ -143,9 +157,6 @@ func (m *runtimeContextManager) PushContext(ctx RuntimeContextDef) {
 		m.requiredFlags |= ComplyTimeSafe
 	}
 	if ctx.FSAccess != nil {
-		if ctx.FSAccess.Parent() != m.fsAccess {
-			panic("RuntimeContextDef.FSAccess must be derived from the current context's FSAccess")
-		}
 		m.fsAccess = ctx.FSAccess
 		m.requiredFlags |= ComplyIoSafe
 	} else if m.requiredFlags&ComplyIoSafe != 0 && m.fsAccess.IsUnrestricted() {
@@ -153,14 +164,16 @@ func (m *runtimeContextManager) PushContext(ctx RuntimeContextDef) {
 	}
 	m.trackTime = m.hardLimits.Millis > 0 || m.softLimits.Millis > 0
 	m.trackCpu = m.hardLimits.Cpu > 0 || m.softLimits.Cpu > 0 || m.trackTime
+	m.trackOps = m.trackCpu || m.cancelScope != nil
 	m.trackMem = m.hardLimits.Memory > 0 || m.softLimits.Memory > 0
+	m.resetBudget()
 	m.suspendDepth = 0
 	m.workDir = resolveWorkDir(m.workDir, ctx.WorkDir)
 	m.status = StatusLive
 	m.termination = nil
 	m.messageHandler = ctx.MessageHandler
 	m.parent = &parent
-	if ctx.GCPolicy == IsolateGCPolicy || ctx.HardLimits.Millis > 0 || ctx.HardLimits.Cpu > 0 || ctx.HardLimits.Memory > 0 {
+	if m.cancelScope != nil || ctx.GCPolicy == IsolateGCPolicy || ctx.HardLimits.Millis > 0 || ctx.HardLimits.Cpu > 0 || ctx.HardLimits.Memory > 0 {
 		m.weakRefPool = NewWeakPool()
 		m.gcPolicy = IsolateGCPolicy
 	} else {
@@ -173,32 +186,49 @@ func (m *runtimeContextManager) GCPolicy() GCPolicy {
 	return m.gcPolicy
 }
 
-func (m *runtimeContextManager) PopContext() RuntimeContext {
+func (m *runtimeContextManager) PopContext() (ctx RuntimeContext) {
 	if m == nil || m.parent == nil {
 		return nil
 	}
+	// A userdata releaser is host code. Even if it panics, close the
+	// filesystem and restore the parent before the panic goes any further.
+	defer func() {
+		if m.fsAccess != m.parent.fsAccess {
+			_ = m.fsAccess.Close()
+		}
+		if m.cancelScope != nil && m.status != StatusKilled {
+			m.recordCancellation()
+		}
+		if m.cancelScope != nil && m.cancelScope != m.parent.cancelScope {
+			// A nested result may retain a parent snapshot. Don't let
+			// that snapshot retain the host's context and its values.
+			*m.cancelScope = cancellationScope{}
+		}
+		mCopy := *m
+		mCopy.cancelScope = nil
+		if mCopy.status == StatusLive {
+			mCopy.status = StatusDone
+		}
+		ctx = &mCopy
+		// Each charge can terminate the parent. Restore it first so that
+		// the next pop always removes the right context.
+		*m = *m.parent
+		// A CPU or time limit may interrupt the first check. As with
+		// LinearRequire, record both charges before checking either.
+		if m.trackMem {
+			m.usedResources.Memory += mCopy.usedResources.Memory
+		}
+		m.RequireCPU(mCopy.usedResources.Cpu)
+		m.RequireMem(0)
+		if m.trackTime {
+			m.updateTimeUsed()
+		}
+	}()
 	if m.gcPolicy == IsolateGCPolicy {
 		m.weakRefPool.ExtractAllMarkedFinalize()
 		releaseResources(m.weakRefPool.ExtractAllMarkedRelease())
 	}
-	if m.fsAccess != m.parent.fsAccess {
-		_ = m.fsAccess.Close()
-	}
-	mCopy := *m
-	if mCopy.status == StatusLive {
-		mCopy.status = StatusDone
-	}
-	// The parent is the current context again before it is charged what the
-	// popped context used, because that charge can terminate the parent.  If
-	// it was charged first, the termination would leave the popped context
-	// in place, and the next pop would remove the wrong one.
-	*m = *m.parent
-	m.RequireCPU(mCopy.usedResources.Cpu)
-	m.RequireMem(mCopy.usedResources.Memory)
-	if m.trackTime {
-		m.updateTimeUsed()
-	}
-	return &mCopy
+	return
 }
 
 // SuspendAccounting pauses CPU, memory, and wall-clock time accounting on the
@@ -219,6 +249,7 @@ func (m *runtimeContextManager) SuspendAccounting() func() {
 		m.savedMem = m.trackMem
 		m.savedTime = m.trackTime
 		m.trackCpu = false
+		m.trackOps = m.cancelScope != nil
 		m.trackMem = false
 		m.trackTime = false
 	}
@@ -242,6 +273,7 @@ func (m *runtimeContextManager) SuspendAccounting() func() {
 				}
 			}
 			m.trackCpu = m.savedCpu
+			m.trackOps = m.trackCpu || m.cancelScope != nil
 			m.trackMem = m.savedMem
 			m.trackTime = m.savedTime
 		})
@@ -284,7 +316,9 @@ func (m *runtimeContextManager) PushIsolatedEvalContext(limits RuntimeResources)
 	}
 	m.trackTime = limits.Millis > 0
 	m.trackCpu = limits.Cpu > 0 || m.trackTime
+	m.trackOps = m.trackCpu || m.cancelScope != nil
 	m.trackMem = limits.Memory > 0
+	m.resetBudget()
 	m.suspendDepth = 0
 	m.stopLevel = 0
 	m.status = StatusLive
@@ -298,9 +332,9 @@ func (m *runtimeContextManager) PushIsolatedEvalContext(limits RuntimeResources)
 			if m.parent == nil {
 				return
 			}
+			defer func() { *m = *m.parent }()
 			m.weakRefPool.ExtractAllMarkedFinalize()
 			releaseResources(m.weakRefPool.ExtractAllMarkedRelease())
-			*m = *m.parent
 		})
 	}
 }
@@ -309,42 +343,45 @@ func (m *runtimeContextManager) RequireCPU(cpuAmount uint64) {
 	if m.trackCpu {
 		// The path with limit is "outlined" so RequireCPU can be inlined,
 		// minimising the overhead when there is no limit.
-		m.requireCPU(cpuAmount)
+		m.requireCPU(cpuAmount, false)
 	}
 }
 
-// requireOpCPU is RequireCPU(1) for the opcode at pc of c, in the run loop.
-// When CPU is tracked it first records pc in c, so that if the context is
-// terminated here a Debugger's abort event sees the frame at the opcode it
-// stopped at (the run loop otherwise keeps pc to itself).  That costs a store
-// next to a call that is made anyway, and nothing when CPU is not tracked.
-//
-// Important for this function to inline.
+// Keep the untracked opcode path to a single inlined test. The run loop
+// keeps pc local, so save it before either check can report a debugger abort.
 func (m *runtimeContextManager) requireOpCPU(c *LuaCont, pc int32) {
-	if m.trackCpu {
+	if m.trackOps {
 		c.pc = pc
-		m.requireCPU(1)
+		m.requireCPU(1, true)
 	}
 }
 
 //go:noinline
-func (m *runtimeContextManager) requireCPU(cpuAmount uint64) {
-	if m.stopLevel&HardStop != 0 {
-		m.KillContext()
+func (m *runtimeContextManager) requireCPU(cpuAmount uint64, opcode bool) {
+	// Only the opcode path can reach here with CPU accounting disabled.
+	if m.trackCpu {
+		if m.stopLevel&HardStop != 0 {
+			m.KillContext()
+		}
+		cpuUsed := m.usedResources.Cpu + cpuAmount
+		// Record the amount before testing the limit. Some callers (e.g.
+		// pattern matching) charge after doing the work; the parent must
+		// still be charged if that request terminates this context.
+		m.usedResources.Cpu = cpuUsed
+		if atLimit(cpuUsed, m.hardLimits.Cpu) {
+			m.TerminateContext("CPU limit of %d exceeded", m.hardLimits.Cpu)
+		}
+		if m.trackTime && m.nextCpuThreshold <= cpuUsed {
+			m.nextCpuThreshold = cpuUsed + cpuThresholdIncrement
+			m.updateTimeUsed()
+		}
 	}
-	cpuUsed := m.usedResources.Cpu + cpuAmount
-	// The amount is recorded before the limit is tested, so that it counts
-	// even if it terminates the context.  Some callers do their work first and
-	// ask for its CPU afterwards (a pattern match does), and without this a
-	// context terminated by such a request would charge its parent nothing
-	// for that work.
-	m.usedResources.Cpu = cpuUsed
-	if atLimit(cpuUsed, m.hardLimits.Cpu) {
-		m.TerminateContext("CPU limit of %d exceeded", m.hardLimits.Cpu)
-	}
-	if m.trackTime && m.nextCpuThreshold <= cpuUsed {
-		m.nextCpuThreshold = cpuUsed + cpuThresholdIncrement
-		m.updateTimeUsed()
+	if s := m.cancelScope; opcode && s != nil {
+		*s.remaining--
+		if *s.remaining == 0 {
+			*s.remaining = cpuThresholdIncrement
+			m.checkCancellation()
+		}
 	}
 }
 

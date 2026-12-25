@@ -377,70 +377,65 @@ Removes the active context from the "context stack" and returns it.  It ensures
 that resources consumed in the popped context will be accounted for in the
 parent context.
 
-Here is a simple example of how they could be used.
+Pair each push with a pop, including on panic. A pop can itself terminate
+the parent when charging it for the child's work. For normal embedding,
+use one of the thread methods below to manage this boundary.
 
-```golang
+#### `(*Thread).CallContext(def RuntimeContextDef, f func() error) (RuntimeContext, error)`
+
+Like Lua's `runtime.callcontext`, this runs a function under a new set of
+limits and returns the finished context. Exhausting a hard limit gives
+`StatusKilled` and a `ContextTerminationError`. A normal error from `f`
+gives `StatusError`.
+
+#### `(*Thread).CallWithContext(ctx context.Context, def RuntimeContextDef, f func() error) (RuntimeContext, error)`
+
+This also observes a Go context. Only its cancellation function should
+run concurrently with Lua. A binding doing blocking work must propagate
+the context itself. The following example accepts a duration from its
+caller and distinguishes cancellation from an exhausted quota.
+
+```go
 import (
-    "os"
-    rt "github.com/arnodel/golua/runtime"
+    "context"
+    "errors"
+    "io"
+    "time"
 
+    rt "github.com/internetisalie/golua/runtime"
 )
 
-func main() {
-    r := rt.NewRuntime(os.Stdout)
-
-    r.PushContext(rt.RuntimeContextDef{
-        HardLimits: rt.RuntimeResources{
-          Mem: 100000,
-          Cpu: 1000000,
-        },
-        RequiredFlags: rt.ComplyIoSafe
+func run(parent context.Context, timeout time.Duration, source []byte) error {
+    ctx, cancel := context.WithTimeout(parent, timeout)
+    defer cancel()
+    r := rt.New(io.Discard)
+    defer r.Close(nil)
+    t := r.MainThread()
+    state, err := t.CallWithContext(ctx, rt.RuntimeContextDef{
+        HardLimits: rt.RuntimeResources{Memory: 1 << 20, Cpu: 1000000},
+    }, func() error {
+        f, err := r.CompileAndLoadLuaChunk("input", source, rt.TableValue(r.GlobalEnv()))
+        if err != nil {
+            return err
+        }
+        _, err = rt.Call1(t, rt.FunctionValue(f))
+        return err
     })
-    // Now executing Lua code in this runtime will be subject to these limitations
-    // If the limits are exceeded, the Go runtime will panic with a
-    // rt.QuotaExceededError.
-
-    // Do something in this context
-
-    ctx := r.PopContext()
-    // We are back to the initial execution context.  PushContext calls can be
-    // nested.  The returned ctx is a RuntimeContext that can be inspected.
+    if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+        return ctx.Err()
+    }
+    if state != nil && state.Status() == rt.StatusKilled {
+        // A quota or an explicit hard stop terminated this call.
+    }
+    return err
 }
 ```
 
-The `*runtime.Runtime` type has another method.
-
-#### `(*Runtime).CallContext(def RuntimeContextDef, f func() *Error) (RuntimeContext, *Error)`
-
-Similar to Lua's `runtime.callcontext`.  It is a convenience function to run
-some code in a given context, catching the `QuotaExceededError` panics if they
-occur and returning the finished context. So the above could be rewritten safely
-as follows.
-
-```golang
-import (
-    "os"
-    rt "github.com/arnodel/golua/runtime"
-
-)
-
-func main() {
-    r := rt.NewRuntime(os.Stdout)
-
-    ctx, err := r.CallContext(rt.RuntimeContextDef{
-        HardLimits: rt.RuntimeResources{
-          Mem: 100000,
-          Cpu: 1000000,
-        },
-        RequiredFlags: rt.ComplyIoSafe
-    }, func() *rt.Error {
-        // Do something in this context, returning an error if appropriate.
-        // That error will set the context status to "error".
-    })
-
-    // Panics due to quota exceeded will be recovered from.
-}
-```
+`CallWithContext` isolates finalizers, inherits enclosing cancellation
+signals and unwinds suspended goroutine stacks started in its scope.
+`noquotas` builds return `ErrContextUnsupported`. See
+[cancellable workers](notes/cancellable-workers.md) for the checkpoints,
+coroutine restrictions and bounded execution in fresh runtimes.
 
 #### `(*Runtime).TerminateContext(format string, args ...interface{})`
 
@@ -453,15 +448,15 @@ userdata.  Finalizers are run once the garbage collector knows the values are no
 longer reachable.  This is used in the standard library to make sure open files
 which are no longer used are closed.
 
-The Golua runtime makes sure that when a value is created within a runtime
-context with restricted resources, running its finalizer will not use another
-context's resources.  However, only in the case of userdata,  it is sometimes
-the case the value contains a resource that should be released unconditionnally
-(e.g. a file descriptor).  Golua provides a general mechanism to support that,
-simply by defining a `ReleaseResources` method on the underlying type.  That
-method is guaranteed to run before the runtime context is closed, but after the
-Lua finalizer runs if it exists.  For example in the standard library, the
-underlying type of file userdata is as follows.
+An isolated context runs its own Lua finalizers. Hard termination skips
+remaining finalizers, so userdata that owns a resource such as a file
+descriptor needs independent cleanup. Implement `ReleaseResources` on the
+underlying Go type and register it with `r.NewUserDataValue`. The pool
+that first registered the userdata owns its release, even if a nested
+context changes the metatable. Cleanup follows any Lua finalizer that
+ran and also runs when Lua execution was terminated.
+
+For example, the standard library's file userdata wraps a Go value:
 
 ```golang
 type File struct {
@@ -477,12 +472,11 @@ close the `os.File` instance it owns.  This is done as follows.
 
 ```golang
 
-// The *File type implements the ResourceReleaser interface.
+// The *File type implements the UserDataResourceReleaser interface.
 func (f *File) ReleaseResources(d *rt.UserData) {
 	f.cleanup()
 }
 
-// Included to show what happens in Prefinalize
 func (f *File) cleanup() {
 	if !f.IsClosed() {
 		f.Close()
@@ -493,10 +487,7 @@ func (f *File) cleanup() {
 }
 ```
 
-The runtime makes sure that any userdata that implements
-`runtime.ResourceReleaser` interface will have its `ReleaseResources` method
-called unconditionally.  Of course it is important that the code in those
-methods consumes as little resources as possible.
+Keep `ReleaseResources` short. It must not panic or call Lua.
 
 For details about the semantics see the
 [userdata.quotas.lua](runtime/lua/userdata.quotas.lua) test file
@@ -508,9 +499,8 @@ For details about the semantics see the
 The basic means of enforcing CPU limits is the following.
 #### `(*Runtime).RequireCPU(n uint64)`
 
-This method checks that `n` units of CPU are available.  If that is the case,
-the amount of CPU used is updated and execution continues.  Otherwise, the Go
-thread panics with `runtime.QuotaExceededError`.
+When CPU tracking is active, this records `n` units of CPU use. Reaching
+the hard limit raises a `runtime.ContextTerminationError`.
 
 The approach is to call `RequireCPU` before a unit of work is done.
 - In a loop an amount of CPU should be required that is proportional to the
@@ -540,9 +530,8 @@ charges, not a measurement of resident memory or garbage collection.
 
 #### `(*Runtime).RequireMem(n uint64)`
 
-This methods checks that `n` units of memory are available.  If that is the case,
-the amount of CPU used is updated and execution continues.  Otherwise, the Go
-thread panics with `runtime.QuotaExceededError`.
+When memory tracking is active, this records `n` units of memory use.
+Reaching the hard limit raises a `runtime.ContextTerminationError`.
 
 #### `(*Runtime).ReleaseMem(n uint64)`
 

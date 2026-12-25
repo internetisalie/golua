@@ -4,6 +4,7 @@
 package runtime
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/internetisalie/golua/safeio"
@@ -184,6 +185,12 @@ func (m *runtimeContextManager) TerminateContext(format string, args ...interfac
 func (r *Runtime) RequireCPU(cpuAmount uint64) {}
 
 func (r *Runtime) requireOpCPU(c *LuaCont, pc int32) {}
+
+func (r *Runtime) cancellable() bool                         { return false }
+func (r *Runtime) checkCancellation()                        {}
+func (r *Runtime) enableCancellation(context.Context) func() { panic(ErrContextUnsupported) }
+func (t *Thread) trackGoroutine()                            {}
+func (t *Thread) releaseGoroutine()                          {}
 
 func (r *Runtime) UnusedCPU() uint64 { return 0 }
 

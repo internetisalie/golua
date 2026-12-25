@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"unsafe"
+	"weak"
 
 	"github.com/internetisalie/golua/runtime/internal/luagc"
 )
@@ -11,11 +12,24 @@ type ResourceReleaser interface {
 }
 
 func releaseResources(refs []luagc.Value) {
+	var failure any
 	for _, r := range refs {
 		if rr, ok := r.(ResourceReleaser); ok {
-			rr.ReleaseResources()
+			if p := releaseResource(rr); p != nil && failure == nil {
+				failure = p
+			}
 		}
 	}
+	if failure != nil {
+		panic(failure)
+	}
+}
+
+// A host panic must reach its caller, but first release the rest of the batch.
+func releaseResource(rr ResourceReleaser) (failure any) {
+	defer func() { failure = recover() }()
+	rr.ReleaseResources()
+	return nil
 }
 
 type UserDataResourceReleaser interface {
@@ -27,6 +41,12 @@ type UserDataResourceReleaser interface {
 type UserData struct {
 	value interface{}
 	meta  *Table
+
+	// The first pool to register Go cleanup owns it for the lifetime of
+	// this userdata, including its finalizer clones. A shared context uses
+	// the same pool; an isolated context cannot take over the resource.
+	// Don't keep the entire pool alive if the userdata escapes its scope.
+	releaseOwner weak.Pointer[WeakPool]
 }
 
 var _ ResourceReleaser = (*UserData)(nil)
@@ -65,8 +85,7 @@ func (d *UserData) Clone() luagc.Value {
 	return clone
 }
 
-// HasFinalizer returns true if the user data has finalizing code (either via
-// __gc metamethod or the value needs prefinalization).
+// MarkFlags reports the Lua finalization and Go cleanup the userdata supports.
 func (d *UserData) MarkFlags() (flags luagc.MarkFlags) {
 	_, ok := d.value.(UserDataResourceReleaser)
 	if ok {
@@ -78,7 +97,35 @@ func (d *UserData) MarkFlags() (flags luagc.MarkFlags) {
 	return flags
 }
 
-// Prefinalizer runs the value's prefinalize
+func (r *Runtime) markUserData(d *UserData) {
+	flags := d.MarkFlags()
+	if flags&luagc.Release != 0 {
+		if d.releaseOwner == (weak.Pointer[WeakPool]{}) {
+			d.releaseOwner = weak.Make(r.weakRefPool)
+		} else if d.releaseOwner.Value() != r.weakRefPool {
+			// Keep __gc in the context that set it. Moving the child's
+			// finalizer to the owner would let it outlive cancellation.
+			flags &^= luagc.Release
+			if flags == 0 {
+				// Mark ignores zero flags. A previous assignment in this
+				// context may have installed a __gc that was just removed.
+				r.weakRefPool.clearUserDataFinalizer(d)
+				return
+			}
+		}
+	}
+	r.addFinalizer(d, flags)
+}
+
+func (p *WeakPool) clearUserDataFinalizer(d *UserData) {
+	p.mx.Lock()
+	defer p.mx.Unlock()
+	if entry := p.entries[d.Key()]; entry != nil {
+		entry.setFlag(weFinalized)
+	}
+}
+
+// ReleaseResources asks the wrapped value to release its Go resources.
 func (d *UserData) ReleaseResources() {
 	if pf, ok := d.value.(UserDataResourceReleaser); ok {
 		pf.ReleaseResources(d)
@@ -86,12 +133,12 @@ func (d *UserData) ReleaseResources() {
 }
 
 // NewUserDataValue creates a Value containing the user data with the given Go
-// value and metatable.  It also registers a GC finalizer if the metadata has a
-// __gc field.
+// value and metatable. It registers Go resource cleanup and any __gc
+// metamethod in the current context's pool.
 func (r *Runtime) NewUserDataValue(iface interface{}, meta *Table) Value {
 	r.RequireSize(unsafe.Sizeof(UserData{}))
 	udata := NewUserData(iface, meta)
-	r.addFinalizer(udata, udata.MarkFlags())
+	r.markUserData(udata)
 	return UserDataValue(udata)
 }
 

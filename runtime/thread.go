@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"unsafe"
@@ -31,10 +32,8 @@ const maxRunContinuationDepth = 1000
 
 // Data passed between Threads via their resume channel (Thread.resumeCh).
 //
-// Supported types for exception are ContextTerminationError (which means
-// execution has run out of resources) and threadClose (which means the thread
-// should be closed without resuming execution, new in Lua 5.4 via the
-// coroutine.close() function).  Other types will cause a panic.
+// exception carries a panic to re-raise on the receiving goroutine. It can
+// also request a normal coroutine close or the disposal of a suspended stack.
 type valuesError struct {
 	args      []Value     // arguments ot yield or resume
 	err       error       // execution error
@@ -45,7 +44,6 @@ type valuesError struct {
 //
 // The mutex guarantees that if status == ThreadRunning, then caller
 // is not nil.
-//
 type Thread struct {
 	*Runtime
 	mux         sync.Mutex
@@ -85,11 +83,15 @@ type Thread struct {
 	// A light thread has no goroutine of its own: see lightthread.go, the
 	// only place where these change.
 	light       bool         // The thread is light
+	resumed     bool         // The thread was resumed and its yield has yet to return
+	closing     bool         // Closed while suspended (set by getResumeValues)
 	body        Callable     // What the thread runs, until it has started
 	term        *Termination // Receives what the body returns
-	resumed     bool         // The thread was resumed and its yield has yet to return
-	closing     bool         // Closed while suspended (set by getResumeValues; in resumed's padding)
 	resumedWith []Value      // The values of that resume, which the yield returns
+
+	// The parent pointer identifies the active context at Resume. Set only
+	// while running under CallWithContext, including across promotion.
+	resumeContext *runtimeContextManager
 }
 
 // NewThread creates a new thread out of a Runtime.  Its initial
@@ -135,6 +137,11 @@ func IsUncatchableError(err error) bool {
 	return errors.As(err, &ue) && ue.Uncatchable()
 }
 
+const (
+	resumeChannelSize  = 100 // Estimated channel size; retained by the thread.
+	goroutineStackSize = 2 << 10
+)
+
 // ensureResumeCh makes the channel that the thread waits on for values from
 // another thread, if it has none.  A thread needs it from when it has a
 // goroutine, or waits for one that has: it must be there before the other
@@ -142,7 +149,7 @@ func IsUncatchableError(err error) bool {
 // never has one.
 func (t *Thread) ensureResumeCh() {
 	if t.resumeCh == nil {
-		t.RequireSize(100) // A guess at the size of a channel
+		t.RequireSize(resumeChannelSize)
 		t.resumeCh = make(chan valuesError)
 	}
 }
@@ -297,6 +304,9 @@ func (t *Thread) contAfterError(c Cont, err error) (Cont, error) {
 // and that will be caught in the defer() clause below.
 type threadClose struct{}
 
+// Like threadClose, but unwind only the Go stack, without running Lua.
+type threadAbort struct{}
+
 //
 // Coroutine management
 //
@@ -306,28 +316,25 @@ type threadClose struct{}
 // the thread's body, and if not the thread had got further than that.
 func (t *Thread) startGoroutine(c Cont, isCall bool) {
 	t.ensureResumeCh()
-	t.RequireBytes(2 << 10) // A goroutine starts off with 2k stack
+	t.RequireBytes(goroutineStackSize)
+	stackBudget := t.continuationBudget()
+	t.trackGoroutine()
 	go func() {
 		var (
 			args []Value
 			err  error
 		)
-		// If there was a panic due to an exceeded quota, we need to end the
-		// thread and propagate that panic to the calling thread
+		// Panics (including host panics) must cross the channel. A recover
+		// at the invocation boundary cannot catch one on this stack.
 		defer func() {
 			r := recover()
-			if r != nil {
-				switch r.(type) {
-				case ContextTerminationError:
-				case threadClose:
-					// This means we want to close the coroutine, so no panic!
-					r = nil
-				default:
-					panic(r)
-				}
+			if _, closing := r.(threadClose); closing {
+				r = nil
+				t.closing = false
 			}
-			t.end(args, err, r)
+			t.end(args, err, r, stackBudget)
 		}()
+		t.checkCancellation()
 		err = t.runContinuation(c, isCall)
 		args = t.term.Etc()
 	}()
@@ -341,8 +348,14 @@ func (t *Thread) Status() ThreadStatus {
 // Resume execution of a suspended thread.  Its status switches to
 // running while its caller's status switches to suspended.
 func (t *Thread) Resume(caller *Thread, args []Value) ([]Value, error) {
+	if t.Runtime != nil {
+		t.checkCancellation()
+	}
 	if t.light {
 		return t.resumeLight(caller, args)
+	}
+	if t.status == ThreadSuspended && caller.status == ThreadOK {
+		caller.ensureResumeCh()
 	}
 	t.mux.Lock()
 	if t.status != ThreadSuspended {
@@ -356,15 +369,29 @@ func (t *Thread) Resume(caller *Thread, args []Value) ([]Value, error) {
 	}
 	caller.mux.Lock()
 	if caller.status != ThreadOK {
+		caller.mux.Unlock()
+		t.mux.Unlock()
 		panic("Caller of thread to resume is not running")
 	}
-	t.caller = caller
-	t.status = ThreadOK
+	t.beginResume(caller)
 	t.mux.Unlock()
 	caller.mux.Unlock()
-	caller.ensureResumeCh()
 	t.sendResumeValues(args, nil, nil)
 	return caller.getResumeValues()
+}
+
+func (t *Thread) beginResume(caller *Thread) {
+	t.caller = caller
+	t.status = ThreadOK
+	if t.cancellable() {
+		t.resumeContext = t.parent
+	}
+}
+
+// Direct PushContext and PushIsolatedEvalContext do not change noYieldDepth.
+// A yield would leave that frame installed on the waiting resumer.
+func (t *Thread) yieldBlocked() bool {
+	return t.noYieldDepth > 0 || (QuotasAvailable && t.resumeContext != nil && t.resumeContext != t.parent)
 }
 
 // Close a suspended thread.  If successful, its status switches to dead.  The
@@ -373,6 +400,10 @@ func (t *Thread) Resume(caller *Thread, args []Value) ([]Value, error) {
 // the cleanup process, or if the thread had already stopped with an error
 // previously.
 func (t *Thread) Close(caller *Thread) (bool, error) {
+	t.checkCancellation()
+	if !t.light && t.status == ThreadSuspended && caller.status == ThreadOK {
+		caller.ensureResumeCh()
+	}
 	t.mux.Lock()
 	if t.status != ThreadSuspended {
 		t.mux.Unlock()
@@ -385,15 +416,16 @@ func (t *Thread) Close(caller *Thread) (bool, error) {
 	}
 	caller.mux.Lock()
 	if caller.status != ThreadOK {
+		caller.mux.Unlock()
+		t.mux.Unlock()
 		panic("Caller of thread to close is not running")
 	}
 	if t.light {
-		_ = t.endLight(nil)
 		t.mux.Unlock()
 		caller.mux.Unlock()
+		_ = t.endLight(nil)
 		return true, nil
 	}
-	caller.ensureResumeCh()
 	// The thread needs to go back to running to empty its close stack, before
 	// becoming dead.
 	t.caller = caller
@@ -410,7 +442,7 @@ var errYieldAcrossGo = errors.New("attempt to yield across a Go-call boundary")
 // Yield to the caller thread.  The yielding thread's status switches to
 // suspended.  The caller's status must be OK.
 func (t *Thread) Yield(args []Value) ([]Value, error) {
-	if t.status == ThreadDead || t.noYieldDepth > 0 {
+	if t.status == ThreadDead || t.yieldBlocked() {
 		// Go code that cannot be suspended is waiting for the code that
 		// yields: a function declared NoYieldAcross, a debug hook, or the
 		// thread's own ending, which calls the __close handlers of the
@@ -423,6 +455,7 @@ func (t *Thread) Yield(args []Value) ([]Value, error) {
 	}
 	t.mux.Lock()
 	if t.status != ThreadOK {
+		t.mux.Unlock()
 		panic("Thread to yield is not running")
 	}
 	caller := t.caller
@@ -432,10 +465,13 @@ func (t *Thread) Yield(args []Value) ([]Value, error) {
 	}
 	caller.mux.Lock()
 	if caller.status != ThreadOK {
+		caller.mux.Unlock()
+		t.mux.Unlock()
 		panic("Caller of thread to yield is not OK")
 	}
 	t.status = ThreadSuspended
 	t.caller = nil
+	t.resumeContext = nil
 	t.mux.Unlock()
 	caller.mux.Unlock()
 	caller.sendResumeValues(args, nil, nil)
@@ -444,27 +480,39 @@ func (t *Thread) Yield(args []Value) ([]Value, error) {
 
 // This turns off the thread, cleaning up its close stack.  The thread must be
 // running.
-func (t *Thread) end(args []Value, err error, exception interface{}) {
+func (t *Thread) end(args []Value, err error, exception interface{}, stackBudget continuationBudget) {
 	caller := t.caller
-	t.mux.Lock()
-	caller.mux.Lock()
-	defer t.mux.Unlock()
-	defer caller.mux.Unlock()
 	switch {
 	case t.status != ThreadOK:
 		panic("Called Thread.end on a non-running thread")
 	case caller.status != ThreadOK:
 		panic("Caller thread of ending thread is not OK")
 	}
-	close(t.resumeCh)
-	t.status = ThreadDead
+	// The caller is parked until the send. Keep the channel usable for
+	// nested resumes in __close, and never hold either mutex across Lua.
+	// The defer also catches a *new* panic during normal close or release.
+	defer func() {
+		if r := recover(); r != nil {
+			exception = r
+		}
+		t.closeStack.truncate(0)
+		close(t.resumeCh)
+		t.status = ThreadDead
+		t.caller = nil
+		t.resumeContext = nil
+		t.closeErr = err
+		// No access to shared state after handing execution back.
+		caller.sendResumeValues(args, err, exception)
+	}()
+	defer t.releaseGoroutine()
+	defer stackBudget.release(t.Runtime, goroutineStackSize)
 	t.caller = nil
-	err = t.cleanupCloseStack(nil, 0, err) // TODO: not nil
-	t.closeErr = err
-	// Before the caller gets the values: from then on it is the caller that
-	// runs, and this goroutine must touch nothing they share.
-	t.ReleaseBytes(2 << 10) // The goroutine will terminate after this
-	caller.sendResumeValues(args, err, exception)
+	if exception == nil {
+		t.noYieldDepth++
+		t.checkCancellation()
+		err = t.cleanupCloseStack(nil, 0, err)
+		t.checkCancellation()
+	}
 }
 
 func (t *Thread) call(c Callable, args []Value, next Cont) error {
@@ -476,12 +524,14 @@ func (t *Thread) call(c Callable, args []Value, next Cont) error {
 func (t *Thread) getResumeValues() ([]Value, error) {
 	res := <-t.resumeCh
 	if res.exception != nil {
-		if _, ok := res.exception.(threadClose); ok {
+		switch res.exception.(type) {
+		case threadClose, threadAbort:
 			// Not an abort for a Debugger: see triggerAbortEvent.
 			t.closing = true
 		}
 		panic(res.exception)
 	}
+	t.checkCancellation()
 	return res.args, res.err
 }
 
@@ -503,28 +553,81 @@ func (t *Thread) sendResumeValues(args []Value, err error, exception interface{}
 //
 // See quotas.md for details about this API.
 func (t *Thread) CallContext(def RuntimeContextDef, f func() error) (ctx RuntimeContext, err error) {
+	return t.callContext(nil, def, f)
+}
+
+// CallWithContext runs f like CallContext, with cooperative cancellation.
+// Cancellation terminates Lua execution with StatusKilled and a value
+// ContextTerminationError wrapping ctx.Err(). Go functions must arrange to
+// interrupt their own blocking work. Only the cancel function may be called
+// concurrently with execution.
+//
+// The call owns its finalizers and any coroutine goroutines started inside
+// it. Suspended goroutines are unwound without calling Lua when it exits,
+// even on success. A coroutine may not yield across a context it pushes
+// while cancellation is active. Nested calls inherit all enclosing signals.
+//
+// A noquotas build returns ErrContextUnsupported without invoking f.
+// As with CallContext, ownership of def.FSAccess transfers to the runtime,
+// including on pre-cancellation or rejection.
+func (t *Thread) CallWithContext(ctx context.Context, def RuntimeContextDef, f func() error) (RuntimeContext, error) {
+	if !QuotasAvailable {
+		_ = def.FSAccess.Close()
+		return nil, ErrContextUnsupported
+	}
+	if ctx == nil {
+		panic("runtime: nil context")
+	}
+	def.GCPolicy = IsolateGCPolicy
+	return t.callContext(ctx, def, f)
+}
+
+func (t *Thread) callContext(signal context.Context, def RuntimeContextDef, f func() error) (ctx RuntimeContext, err error) {
 	t.PushContext(def)
 	c, h := t.CurrentCont(), t.closeStack.size()
 	t.startCont = c
 	protectedCallDepth := t.protectedCallDepth
 	defer func() {
+		r := recover()
 		// The protected calls that f made are over, also those that a
 		// termination of the context went through.
 		t.protectedCallDepth = protectedCallDepth
+		if r != nil {
+			t.closeStack.truncate(h)
+		}
 		ctx = t.PopContext()
-		if r := recover(); r != nil {
-			t.closeStack.truncate(h) // No resources to run that, so just discard it.
+		if r != nil {
 			termErr, ok := r.(ContextTerminationError)
 			if !ok {
 				panic(r)
 			}
 			err = termErr
+		} else if ctx.Status() == StatusKilled {
+			// Cancellation during resource release.
+			err = ctx.(*runtimeContextManager).terminationError()
 		}
+		// This is now the parent. A child cannot catch its cancellation,
+		// even if the child was already killed by a quota of its own.
+		t.checkCancellation()
 	}()
-	err = t.cleanupCloseStack(c, h, f())
+	if signal != nil {
+		defer t.enableCancellation(signal)()
+	}
+	if t.cancellable() && t.caller != nil {
+		// Contexts belong to the runtime. Yielding across this call
+		// would leave a suspended coroutine's context on its resumer.
+		t.noYieldDepth++
+		defer func() { t.noYieldDepth-- }()
+	}
+	t.checkCancellation()
+	err = f()
+	t.checkCancellation()
+	err = t.cleanupCloseStack(c, h, err)
+	t.checkCancellation()
 	if t.GCPolicy() == IsolateGCPolicy {
 		t.runFinalizers(t.weakRefPool.ExtractAllMarkedFinalize())
 	}
+	t.checkCancellation()
 	if err != nil {
 		t.setStatus(StatusError)
 	}
@@ -543,18 +646,29 @@ func (t *Thread) CallIsolatedEvalContext(limits RuntimeResources, f func() error
 	}
 	protectedCallDepth := t.protectedCallDepth
 	defer func() {
+		r := recover()
 		t.protectedCallDepth = protectedCallDepth
-		pop()
-		if r := recover(); r != nil {
+		if r != nil {
 			t.closeStack.truncate(h)
+		}
+		pop()
+		if r != nil {
 			termErr, ok := r.(ContextTerminationError)
 			if !ok {
 				panic(r)
 			}
 			err = termErr
 		}
+		t.checkCancellation()
 	}()
-	err = t.cleanupCloseStack(c, h, f())
+	if t.cancellable() && t.caller != nil {
+		t.noYieldDepth++
+		defer func() { t.noYieldDepth-- }()
+	}
+	t.checkCancellation()
+	err = f()
+	t.checkCancellation()
+	err = t.cleanupCloseStack(c, h, err)
 	return
 }
 
@@ -581,6 +695,7 @@ func (s *closeStack) pop() (Value, bool) {
 	}
 	sz--
 	v := s.stack[sz]
+	s.stack[sz] = NilValue
 	s.stack = s.stack[:sz]
 	return v, true
 }
@@ -588,6 +703,7 @@ func (s *closeStack) pop() (Value, bool) {
 func (s *closeStack) truncate(h int) {
 	sz := len(s.stack)
 	if sz > h {
+		clear(s.stack[h:])
 		s.stack = s.stack[:h]
 	}
 }
@@ -619,6 +735,7 @@ func (t *Thread) cleanupCloseStack(c Cont, h int, err error) error {
 	}
 	closeStack := &t.closeStack
 	for closeStack.size() > h {
+		t.checkCancellation()
 		v, _ := closeStack.pop()
 		if Truth(v) {
 			// Lua 5.5: __close receives 1 arg (the object) when closing normally,
@@ -641,10 +758,8 @@ func (t *Thread) cleanupCloseStack(c Cont, h int, err error) error {
 	return err
 }
 
-//
 // messageHandlerCont is a continuation that handles an error message (i.e.
 // turns it to handled).
-//
 type messageHandlerCont struct {
 	c     Cont
 	err   Value

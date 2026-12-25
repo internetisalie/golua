@@ -244,7 +244,7 @@ func (r *Runtime) SetRawMetatable(v Value, meta *Table) {
 	case UserDataType:
 		udata := v.AsUserData()
 		udata.SetMetatable(meta)
-		r.addFinalizer(udata, udata.MarkFlags())
+		r.markUserData(udata)
 	default:
 		// Should there be an error here?
 	}
@@ -273,13 +273,26 @@ func (r *Runtime) runPendingFinalizers() {
 
 func (r *Runtime) runFinalizers(refs []luagc.Value) {
 	for _, ref := range refs {
-		term := NewTerminationWith(nil, 0, false)
-		v := AsValue(ref)
-		err, _ := metacall(r.gcThread, v, metaGc, []Value{v}, term)
+		r.checkCancellation()
+		err := r.runFinalizer(AsValue(ref))
 		if err != nil {
 			r.Warn(fmt.Sprintf("error in finalizer: %s", err))
 		}
 	}
+}
+
+// The GC thread is reused across contexts. A panic unwinding a finalizer
+// bypasses normal protected-call and close processing on that thread, not
+// the thread which established the context.
+func (r *Runtime) runFinalizer(v Value) error {
+	t := r.gcThread
+	h, depth := t.closeStack.size(), t.protectedCallDepth
+	defer func() {
+		t.closeStack.truncate(h)
+		t.protectedCallDepth = depth
+	}()
+	err, _ := metacall(t, v, metaGc, []Value{v}, NewTerminationWith(nil, 0, false))
+	return err
 }
 
 func (t *Thread) CollectGarbage() {

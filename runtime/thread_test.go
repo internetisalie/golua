@@ -156,7 +156,7 @@ func TestThread_end(t *testing.T) {
 			gotPanic := func() (res interface{}) {
 				defer func() { res = recover() }()
 				caller := th.caller // The caller is removed when th is killed
-				th.end(tt.args.args, tt.args.err, tt.args.extra)
+				th.end(tt.args.args, tt.args.err, tt.args.extra, continuationBudget{})
 				_, _ = caller.getResumeValues()
 				return
 			}()

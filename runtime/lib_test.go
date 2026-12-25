@@ -104,3 +104,34 @@ func TestRuntime_CompileUnterminatedStringWithCR(t *testing.T) {
 		}
 	}
 }
+
+func TestCompileFailurePreservesMemoryCharge(t *testing.T) {
+	if !QuotasAvailable {
+		t.Skip("memory accounting disabled")
+	}
+	r := New(os.Stdout)
+	defer r.Close(nil)
+	_, err := r.MainThread().CallContext(RuntimeContextDef{
+		HardLimits: RuntimeResources{Memory: 64 << 10},
+	}, func() error {
+		// Keep an unrelated allocation live. A second release of the AST
+		// can silently refund this allocation instead of causing a panic.
+		r.RequireBytes(128)
+		// Fail in the parser, AST compiler and register allocator in turn.
+		many := "return function(" + strings.Repeat("x,", 300) + "y) return y end"
+		for _, src := range []string{"local =", "goto missing", many, "return 42"} {
+			_, size, err := r.CompileLuaChunk("worker", []byte(src))
+			if (err == nil) != (src == "return 42") {
+				t.Fatalf("compiling %q: %v", src, err)
+			}
+			r.ReleaseMem(size)
+			if got := r.UsedResources().Memory; got != 128 {
+				t.Fatalf("after compiling %q: charged %d bytes, want 128", src, got)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}

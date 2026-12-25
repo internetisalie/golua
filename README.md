@@ -86,8 +86,11 @@ killed
 262144
 ```
 
-See [execution quotas](quotas.md) and the
-[design proposal for cancellable Lua workers](notes/cancellable-workers.md).
+See [execution quotas](quotas.md) and
+[cancellable Lua workers](notes/cancellable-workers.md). `Thread.CallWithContext`
+adds cooperative cancellation to an embedded runtime. For isolated calls, the
+optional [`worker`](worker) package runs a text module in a fresh runtime and
+can notify an event loop when a result is ready.
 
 ### Importing and using Go packages
 

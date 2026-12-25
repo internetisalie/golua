@@ -4,8 +4,33 @@
 package runtime
 
 import (
+	"context"
+	"errors"
+	"io"
 	"testing"
 )
+
+func TestCallWithContextUnsupported(t *testing.T) {
+	r := New(io.Discard)
+	defer r.Close(nil)
+	th := r.MainThread()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, signal := range []context.Context{context.Background(), ctx} {
+		got, err := th.CallWithContext(signal, RuntimeContextDef{}, func() error {
+			t.Fatal("ran callback without cancellation support")
+			return nil
+		})
+		if got != nil || !errors.Is(err, ErrContextUnsupported) {
+			t.Fatalf("got %v, %v; want unsupported", got, err)
+		}
+	}
+	ran := false
+	_, err := th.CallContext(RuntimeContextDef{}, func() error { ran = true; return nil })
+	if !ran || err != nil {
+		t.Fatalf("legacy CallContext: ran=%v err=%v", ran, err)
+	}
+}
 
 func Test_runtimeContextManager_RuntimeContext(t *testing.T) {
 	var m runtimeContextManager

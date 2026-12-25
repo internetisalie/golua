@@ -1,6 +1,13 @@
 package runtime
 
-import "github.com/internetisalie/golua/safeio"
+import (
+	"errors"
+
+	"github.com/internetisalie/golua/safeio"
+)
+
+// ErrContextUnsupported is returned by CallWithContext in noquotas builds.
+var ErrContextUnsupported = errors.New("runtime: interpreter cancellation requires quota support")
 
 // RuntimeContextDef contains the data necessary to create an new runtime context.
 type RuntimeContextDef struct {
@@ -53,6 +60,7 @@ const (
 // should be terminated immediately.
 type ContextTerminationError struct {
 	message string
+	cause   error
 }
 
 var _ error = ContextTerminationError{}
@@ -61,6 +69,10 @@ var _ error = ContextTerminationError{}
 func (e ContextTerminationError) Error() string {
 	return e.message
 }
+
+// Unwrap returns the cancelling context's Err, or nil for a resource limit
+// or explicit hard stop.
+func (e ContextTerminationError) Unwrap() error { return e.cause }
 
 // RuntimeContextStatus describes the status of a context
 type RuntimeContextStatus uint16

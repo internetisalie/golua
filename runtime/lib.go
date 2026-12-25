@@ -473,12 +473,11 @@ func (r *Runtime) compileLuaStat(name string, stat *ast.BlockStat, statSize uint
 
 	// We no longer need the AST (whether that succeeded or not)
 	r.ReleaseMem(statSize)
+	statSize = 0 // The deferred release now has nothing left to do.
 
 	if err != nil {
 		return nil, 0, fmt.Errorf("%s:%s", name, err)
 	}
-
-	statSize = 0 // So that the deferred function above doesn't release the memory again.
 
 	// Account for CPU and memory needed to compile IR to a code unit.  This is
 	// an estimate, but unitSize is proportional to the size of the IR consts.
@@ -507,6 +506,7 @@ func (r *Runtime) compileLuaStat(name string, stat *ast.BlockStat, statSize uint
 		}
 	}
 	if err != nil {
+		r.ReleaseMem(unitSize)
 		return nil, 0, err
 	}
 

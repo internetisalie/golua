@@ -115,9 +115,8 @@ func (t *Thread) resumeLight(caller *Thread, args []Value) ([]Value, error) {
 	if t.resumeDepth >= maxResumeDepth {
 		return nil, errors.New("stack overflow")
 	}
+	t.beginResume(caller)
 	c, isCall := t.lightResumption(args)
-	t.caller = caller
-	t.status = ThreadOK
 	if isCall && t.lightCannotRun(c) {
 		// The thread cannot even start without a goroutine.
 		return t.moveToGoroutine(caller, c, true)
@@ -140,14 +139,28 @@ func (t *Thread) resumeLight(caller *Thread, args []Value) ([]Value, error) {
 // in, which is made to return the values.
 func (t *Thread) lightResumption(args []Value) (c Cont, isCall bool) {
 	if body := t.body; body != nil {
-		t.body = nil
-		t.term = NewTerminationWith(nil, 0, true)
-		c = body.Continuation(t, t.term)
-		t.Push(c, args...)
-		return c, true
+		return t.startLight(body, args), true
 	}
 	t.resumed, t.resumedWith = true, args
 	return t.currentCont, false
+}
+
+// The first frame and its arguments can exhaust memory before runLight
+// installs its panic cleanup. A failed start is not a suspended yield.
+func (t *Thread) startLight(body Callable, args []Value) Cont {
+	started := false
+	defer func() {
+		if !started {
+			t.closeStack.truncate(0)
+			_ = t.endLight(nil)
+		}
+	}()
+	t.body = nil
+	t.term = NewTerminationWith(nil, 0, true)
+	c := body.Continuation(t, t.term)
+	t.Push(c, args...)
+	started = true
+	return c
 }
 
 // runLight is the loop of the light thread t: it runs c and the
@@ -225,7 +238,7 @@ func (t *Thread) YieldFrom(c *GoCont) (Cont, error) {
 		t.resumed, t.resumedWith = false, nil
 		return c.PushingNext(t.Runtime, vals...), nil
 	}
-	if t.noYieldDepth > 0 {
+	if t.yieldBlocked() {
 		return nil, errYieldAcrossGo
 	}
 	if !t.light {
@@ -237,6 +250,7 @@ func (t *Thread) YieldFrom(c *GoCont) (Cont, error) {
 	}
 	t.status = ThreadSuspended
 	t.caller = nil
+	t.resumeContext = nil
 	return nil, errLightYield
 }
 
@@ -247,8 +261,12 @@ func (t *Thread) YieldFrom(c *GoCont) (Cont, error) {
 func (t *Thread) endLight(err error) error {
 	t.status = ThreadDead
 	t.caller = nil
+	t.resumeContext = nil
 	t.light = false
 	t.body = nil
+	if t.closeStack.size() > 0 {
+		defer t.closeStack.truncate(0)
+	}
 	t.closeErr = t.cleanupCloseStack(nil, 0, err)
 	return t.closeErr
 }
@@ -256,7 +274,7 @@ func (t *Thread) endLight(err error) error {
 // IsYieldable is true if the thread can yield: it is not the main thread,
 // and no Go code that a yield cannot cross is waiting for what it is running.
 func (t *Thread) IsYieldable() bool {
-	return !t.IsMain() && t.noYieldDepth == 0
+	return !t.IsMain() && !t.yieldBlocked()
 }
 
 //
@@ -267,8 +285,22 @@ func (t *Thread) IsYieldable() bool {
 // a goroutine that goes on with c (see startGoroutine).  The caller waits for
 // the thread to yield or end, as it does for any thread that has a goroutine.
 func (t *Thread) moveToGoroutine(caller *Thread, c Cont, isCall bool) ([]Value, error) {
+	t.promote(caller, c, isCall)
+	return caller.getResumeValues()
+}
+
+func (t *Thread) promote(caller *Thread, c Cont, isCall bool) {
+	// Allocating either channel or charging the stack can terminate the
+	// context before a goroutine exists to complete the handoff.
+	started := false
+	defer func() {
+		if !started {
+			t.closeStack.truncate(0)
+			_ = t.endLight(nil)
+		}
+	}()
 	t.light = false
 	caller.ensureResumeCh()
 	t.startGoroutine(c, isCall)
-	return caller.getResumeValues()
+	started = true
 }

@@ -9,10 +9,11 @@ import (
 // GoCont implements Cont for functions written in Go.
 type GoCont struct {
 	*GoFunction
-	next  Cont
-	args  []Value
-	etc   []Value // Only for functions with hasEtc; from argsPool, released with c
-	nArgs int
+	budget continuationBudget
+	next   Cont
+	args   []Value
+	etc    []Value // Only for functions with hasEtc; from argsPool, released with c
+	nArgs  int
 }
 
 var _ Cont = (*GoCont)(nil)
@@ -31,6 +32,7 @@ func NewGoCont(t *Thread, f *GoFunction, next Cont) *GoCont {
 	cont := t.goContPool.get()
 	*cont = GoCont{
 		GoFunction: f,
+		budget:     t.continuationBudget(),
 		args:       args,
 		etc:        etc,
 		next:       next,
@@ -45,6 +47,7 @@ func (c *GoCont) Push(r *Runtime, v Value) {
 		c.nArgs++
 	} else if c.hasEtc {
 		r.RequireSize(unsafe.Sizeof(Value{}))
+		c.budget.extend(r)
 		c.etc = append(c.etc, v)
 	}
 }
@@ -79,15 +82,17 @@ func (c *GoCont) PushEtc(r *Runtime, etc []Value) {
 		return
 	}
 FillEtc:
-	if !c.hasEtc {
+	if !c.hasEtc || len(etc) == 0 {
 		return
 	}
 	r.RequireArrSize(unsafe.Sizeof(Value{}), len(etc))
+	c.budget.extend(r)
 	c.etc = append(c.etc, etc...)
 }
 
 // RunInThread implements Cont.RunInThread.
 func (c *GoCont) RunInThread(t *Thread) (next Cont, err error) {
+	t.checkCancellation()
 	if err := t.CheckRequiredFlags(c.safetyFlags); err != nil {
 		return nil, err
 	}
@@ -100,6 +105,7 @@ func (c *GoCont) RunInThread(t *Thread) (next Cont, err error) {
 		return nil, errors.New("stack overflow")
 	}
 	next, err = c.f(t, c)
+	t.checkCancellation()
 	if err == errLightYield {
 		// The thread is suspended in the function, which has not returned:
 		// it is run again when the thread is resumed.
@@ -119,15 +125,13 @@ func (c *GoCont) RunInThread(t *Thread) (next Cont, err error) {
 		// longer referenced, so it's OK.
 		return
 	}
+	c.budget.release(t.Runtime, unsafe.Sizeof(GoCont{})+uintptr(len(c.args)+len(c.etc))*unsafe.Sizeof(Value{}))
 	if c.args != nil {
-		t.ReleaseArrSize(unsafe.Sizeof(Value{}), c.nArgs)
 		t.argsPool.release(c.args)
 	}
 	if c.hasEtc {
-		t.ReleaseArrSize(unsafe.Sizeof(Value{}), len(c.etc))
 		t.argsPool.release(c.etc)
 	}
-	t.ReleaseSize(unsafe.Sizeof(GoCont{}))
 	t.goContPool.release(c)
 	return
 }
