@@ -86,7 +86,8 @@ killed
 262144
 ```
 
-For more details read more [here](quotas.md).
+See [execution quotas](quotas.md) and the
+[design proposal for cancellable Lua workers](notes/cancellable-workers.md).
 
 ### Importing and using Go packages
 
